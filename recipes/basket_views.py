@@ -13,6 +13,8 @@ API du panier « Cette semaine » (envies non datées). Contrat front : `.claude
     POST   /basket/carry-over/               {from_week?, to_week?, item_ids?}
     POST   /basket/shopping-list/            {item_ids? | week?, shopping_list_id? | name?}
     GET|POST /basket/{id}/sub-recipe-modes/  {modes: {recipe_ingredient_id: "buy" | "make"}, replace?}
+    GET    /basket/planned-for-recipe/?recipe_id= | ?dish_key=   ligne prévue (semaine courante + 7 jours)
+    POST   /basket/cook-now/                 {recipe_id | basket_item_id}  ligne datée aujourd'hui → mode cuisine
 
 Cuisiner une envie : `POST /posts/cooked/` avec `basket_item_id` (flux « J'ai cuisiné » canonique).
 « À mon tour » : `POST|DELETE /posts/{id}/my-turn/` (PostViewSet).
@@ -113,6 +115,27 @@ def basket_item_payload(
         ),
         'carried_over_to_id': item.carried_over_to_id,
         'created_at': item.created_at.isoformat(),
+    }
+
+
+def planned_payload(item, request, today) -> dict:
+    """Résumé d'une ligne prévue (HW1) : de quoi écrire « Cuisiner (prévu jeudi) » sans recalcul côté app."""
+    meal_plan = item.meal_plan if item.meal_plan_id else None
+    day = meal_plan.date if meal_plan else None
+    return {
+        'basket_item_id': item.id,
+        'recipe_id': item.recipe_id,
+        'label': item.display_title,
+        'week_start': item.week_start.isoformat(),
+        'status': basket.item_status(item, basket.monday_of(today)),
+        'date': day.isoformat() if day else None,
+        'is_today': day == today if day else False,
+        'meal_time': meal_plan.meal_time if meal_plan else None,
+        'slot_key': meal_plan.slot_key if meal_plan else None,
+        'custom_label': meal_plan.custom_label if meal_plan else None,
+        'meal_plan_id': meal_plan.id if meal_plan else None,
+        'recipe_batch_id': item.recipe_batch_id,
+        'user_id': item.user_id,
     }
 
 
@@ -322,6 +345,46 @@ class BasketViewSet(viewsets.ViewSet):
             except SubRecipeError as exc:
                 raise BasketError(exc.message, exc.status_code, exc.code) from exc
         return Response(batch_modes_payload(batch, request.user))
+
+    @action(detail=False, methods=['get'], url_path='planned-for-recipe')
+    @_basket_errors
+    def planned_for_recipe(self, request):
+        """Ligne ouverte de ta semaine pour cette recette / ce plat (HW1) : `{planned: {...} | null}`."""
+        params = request.query_params
+        recipe_id = basket._parse_int(params.get('recipe_id'), 'recipe_id')
+        dish_key = (params.get('dish_key') or '').strip().lower() or None
+        if recipe_id is None and not dish_key:
+            raise BasketError('recipe_id or dish_key is required', 400, 'missing_dish')
+        today = basket.user_today(request.user)
+        item = basket.planned_line(request.user, recipe_id=recipe_id, dish_key=dish_key, today=today)
+        return Response({'planned': planned_payload(item, request, today) if item else None})
+
+    @action(detail=False, methods=['post'], url_path='cook-now')
+    @_basket_errors
+    def cook_now(self, request):
+        """
+        « Cuisiner maintenant » / « Cuisiner (prévu jeudi) » (HW1) : réutilise la ligne prévue de la recette
+        (ou `basket_item_id`), sinon crée une ligne datée aujourd'hui ; la date aujourd'hui si besoin et
+        renvoie le repas + batch pour lancer le mode cuisine. 201 si une ligne a été créée, 200 sinon.
+        """
+        from .serializers import MealPlanSerializer
+
+        data = request.data
+        result = basket.cook_now(
+            request.user, recipe_id=data.get('recipe_id'), basket_item_id=data.get('basket_item_id')
+        )
+        item = basket.get_item(request.user, result.item.id)
+        return Response(
+            {
+                'basket_item': basket_item_payload(item, request),
+                'created': result.created_item,
+                'rescheduled': result.rescheduled,
+                'meal_plan_id': result.meal_plan.id,
+                'recipe_batch_id': result.recipe_batch.id,
+                'meal_plan': MealPlanSerializer(result.meal_plan, context={'request': request}).data,
+            },
+            status=status.HTTP_201_CREATED if result.created_item else status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=['post'])
     @_basket_errors

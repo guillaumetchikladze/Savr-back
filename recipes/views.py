@@ -76,6 +76,7 @@ from .services.meal_plan_service import (
     create_composer_slot,
     discard_composer_slot,
     infer_meal_time_from_hour,
+    place_recipe_in_slot,
     relink_composer_photos_to_meal_plan,
     update_composer_slot,
 )
@@ -874,39 +875,25 @@ class RecipeBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 except ValueError:
                     continue
 
-                existing_meal_plan = MealPlan.objects.filter(
-                    user=request.user,
-                    date=target_date,
+                # HW1 : recette déjà dans le repas (n'importe quel batch) → rien n'est ajouté ; repas
+                # cuisiné / posté → jamais modifié, nouveau créneau « other » le même jour.
+                meal_plan, existing_mprb = place_recipe_in_slot(
+                    request.user,
+                    target_date=target_date,
                     slot_key=resolved_slot_key,
-                ).first()
-
-                if existing_meal_plan:
-                    if not existing_meal_plan.meal_plan_recipe_batches.filter(recipe_batch=batch).exists():
-                        MealPlanRecipeBatch.objects.create(
-                            meal_plan=existing_meal_plan,
-                            recipe_batch=batch,
-                            portions=portions,
-                            is_portions_overridden=portions is not None,
-                            order=existing_meal_plan.meal_plan_recipe_batches.count(),
-                        )
-                    meal_plan = existing_meal_plan
-                else:
-                    meal_plan = MealPlan.objects.create(
-                        user=request.user,
-                        date=target_date,
-                        meal_time=db_meal_time,
-                        slot_key=resolved_slot_key,
-                        custom_label=custom_label_save if db_meal_time == 'other' else '',
-                        scheduled_time=scheduled_save if db_meal_time == 'other' else None,
-                        meal_type='recipe',
-                        confirmed=False,
-                    )
+                    meal_time=db_meal_time,
+                    recipe_id=batch.recipe_id,
+                    custom_label=custom_label_save if db_meal_time == 'other' else '',
+                    scheduled_time=scheduled_save if db_meal_time == 'other' else None,
+                )
+                if existing_mprb is None:
+                    order = meal_plan.meal_plan_recipe_batches.aggregate(m=Max('order'))['m']
                     MealPlanRecipeBatch.objects.create(
                         meal_plan=meal_plan,
                         recipe_batch=batch,
                         portions=portions,
                         is_portions_overridden=portions is not None,
-                        order=0,
+                        order=0 if order is None else order + 1,
                     )
 
                 created_meal_plans.append(meal_plan)
@@ -3943,9 +3930,14 @@ class MealPlanViewSet(viewsets.ModelViewSet):
                         continue
             return None
 
+        # HW1 : « déjà dans le repas ? » se juge par recette (pas par le batch qu'on vient de créer) et un
+        # repas cuisiné / posté n'est jamais modifié (nouveau créneau « other » le même jour, cf.
+        # `place_recipe_in_slot`). Le batch n'est créé qu'au premier repas qui le reçoit : pas de batch
+        # orphelin quand la recette est déjà partout. `batch_id` = ce nouveau batch, sinon le batch
+        # existant de la recette dans le premier repas.
+        batch = None
+        reused_batch_id = None
         with transaction.atomic():
-            batch = RecipeBatch.objects.create(recipe=recipe, created_by=request.user)
-
             for date_item in dates:
                 date_key = date_item.get('date')
                 meal_time = date_item.get('meal_time')
@@ -3966,39 +3958,27 @@ class MealPlanViewSet(viewsets.ModelViewSet):
                 else:
                     slot_key = meal_time
 
-                existing_meal_plan = MealPlan.objects.filter(
-                    user=request.user,
-                    date=target_date,
+                meal_plan, existing_mprb = place_recipe_in_slot(
+                    request.user,
+                    target_date=target_date,
                     slot_key=slot_key,
-                ).first()
-
-                if existing_meal_plan:
-                    if not existing_meal_plan.meal_plan_recipe_batches.filter(recipe_batch=batch).exists():
-                        MealPlanRecipeBatch.objects.create(
-                            meal_plan=existing_meal_plan,
-                            recipe_batch=batch,
-                            portions=portions,
-                            is_portions_overridden=portions is not None,
-                            order=existing_meal_plan.meal_plan_recipe_batches.count(),
-                        )
-                    meal_plan = existing_meal_plan
+                    meal_time=meal_time,
+                    recipe_id=recipe.id,
+                    custom_label=custom_label if meal_time == 'other' else '',
+                    scheduled_time=scheduled_time,
+                )
+                if existing_mprb is not None:
+                    reused_batch_id = reused_batch_id or existing_mprb.recipe_batch_id
                 else:
-                    meal_plan = MealPlan.objects.create(
-                        user=request.user,
-                        date=target_date,
-                        meal_time=meal_time,
-                        slot_key=slot_key,
-                        custom_label=custom_label if meal_time == 'other' else '',
-                        scheduled_time=scheduled_time,
-                        meal_type='recipe',
-                        confirmed=False,
-                    )
+                    if batch is None:
+                        batch = RecipeBatch.objects.create(recipe=recipe, created_by=request.user)
+                    order = meal_plan.meal_plan_recipe_batches.aggregate(m=Max('order'))['m']
                     MealPlanRecipeBatch.objects.create(
                         meal_plan=meal_plan,
                         recipe_batch=batch,
                         portions=portions,
                         is_portions_overridden=portions is not None,
-                        order=0,
+                        order=0 if order is None else order + 1,
                     )
 
                 created_meal_plans.append(meal_plan)
@@ -4016,7 +3996,8 @@ class MealPlanViewSet(viewsets.ModelViewSet):
 
         # Sérialiser les meal plans créés/mis à jour
         serializer = self.get_serializer(created_meal_plans, many=True)
-        return Response({'batch_id': batch.id, 'meal_plans': serializer.data}, status=status.HTTP_201_CREATED)
+        batch_id = batch.id if batch is not None else reused_batch_id
+        return Response({'batch_id': batch_id, 'meal_plans': serializer.data}, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='apply-to-dates')
     def apply_to_dates(self, request, pk=None):

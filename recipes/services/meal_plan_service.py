@@ -326,6 +326,67 @@ def execute_meal_deletion(user: AbstractBaseUser, payload: dict) -> dict:
     )
 
 
+def meal_is_free(meal_plan: MealPlan) -> bool:
+    """Repas auquel on peut encore ajouter un plat : ni cuisiné (confirmé), ni posté."""
+    return not meal_plan.confirmed and not Post.objects.filter(meal_plan=meal_plan).exists()
+
+
+def place_recipe_in_slot(
+    user: AbstractBaseUser,
+    *,
+    target_date: date_type,
+    slot_key: str,
+    meal_time: str,
+    recipe_id: int,
+    custom_label: str = '',
+    scheduled_time=None,
+) -> tuple[MealPlan, MealPlanRecipeBatch | None]:
+    """
+    Repas cible pour ajouter `recipe_id` au créneau (user, date, slot_key), sans doublon (HW1).
+
+    Renvoie ``(meal_plan, existing_mprb)`` :
+      - créneau libre → nouveau repas (``existing_mprb`` None, à remplir par l'appelant) ;
+      - repas existant non cuisiné qui contient **déjà la recette** (quel que soit son batch) →
+        ce repas + la ligne existante : l'appelant n'ajoute rien ;
+      - repas existant non cuisiné sans la recette → ce repas (``existing_mprb`` None) ;
+      - repas existant **cuisiné ou posté** → jamais modifié : nouveau créneau « other » le même jour
+        (slot UUID, libellé = celui demandé, sinon celui du repas, sinon « Repas »), comme
+        `basket_service.schedule_item`. Recuisiner une recette déjà cuisinée aujourd'hui = un nouveau repas.
+    """
+    existing = MealPlan.objects.filter(user=user, date=target_date, slot_key=slot_key).first()
+    if existing is not None and meal_is_free(existing):
+        mprb = (
+            MealPlanRecipeBatch.objects.filter(meal_plan=existing, recipe_batch__recipe_id=recipe_id)
+            .order_by('order', 'id')
+            .first()
+        )
+        return existing, mprb
+    if existing is not None:
+        label = (custom_label or existing.custom_label or 'Repas')[:80]
+        meal_plan = MealPlan.objects.create(
+            user=user,
+            date=target_date,
+            meal_time='other',
+            slot_key=str(uuid.uuid4()),
+            custom_label=label,
+            scheduled_time=scheduled_time,
+            meal_type='recipe',
+            confirmed=False,
+        )
+        return meal_plan, None
+    meal_plan = MealPlan.objects.create(
+        user=user,
+        date=target_date,
+        meal_time=meal_time,
+        slot_key=slot_key,
+        custom_label=custom_label if meal_time == 'other' else '',
+        scheduled_time=scheduled_time,
+        meal_type='recipe',
+        confirmed=False,
+    )
+    return meal_plan, None
+
+
 def infer_meal_time_from_hour(hour: int | None = None) -> str:
     """Infère breakfast/lunch/dinner selon l'heure locale."""
     if hour is None:

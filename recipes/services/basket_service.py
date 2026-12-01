@@ -574,6 +574,162 @@ def follow_meal_plan_week(meal_plan: MealPlan) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Ligne prévue pour une recette / un plat + « Cuisiner maintenant » (HW1)
+# ---------------------------------------------------------------------------
+PLANNED_WINDOW_DAYS = 7
+
+
+def week_owner_ids(user: AbstractBaseUser) -> list[int]:
+    """
+    Propriétaires des lignes qui comptent comme « ta semaine » pour la détection d'une recette prévue.
+    HW1 : l'utilisateur seul. HW3 (semaine du foyer) : élargir ici à l'union du foyer (comptes acceptés),
+    sans toucher aux appelants.
+    """
+    return [user.id]
+
+
+def _open_lines_window(user: AbstractBaseUser, today: date_type) -> QuerySet[BasketItem]:
+    """Lignes ouvertes (ni cuisinées ni reportées) de la semaine courante ou datées dans aujourd'hui..+7 j."""
+    week = monday_of(today)
+    return (
+        BasketItem.objects.filter(user_id__in=week_owner_ids(user), carried_over_to__isnull=True)
+        .filter(Q(meal_plan__isnull=True) | Q(meal_plan__confirmed=False))
+        .filter(
+            Q(week_start=week)
+            | Q(meal_plan__date__gte=today, meal_plan__date__lte=today + timedelta(days=PLANNED_WINDOW_DAYS))
+        )
+        .select_related('recipe', 'meal_plan', 'recipe_batch', 'inspired_by_post__user')
+    )
+
+
+def _planned_rank(item: BasketItem, today: date_type) -> tuple:
+    """Ordre de préférence : datée à venir (la plus proche) → non datée (ordre du panier) → datée passée."""
+    meal_plan = item.meal_plan if item.meal_plan_id else None
+    if meal_plan is not None and meal_plan.date >= today:
+        return (0, meal_plan.date.toordinal(), item.position, item.id)
+    if meal_plan is None:
+        return (1, 0, item.position, item.id)
+    return (2, -meal_plan.date.toordinal(), item.position, item.id)
+
+
+def planned_line(
+    user: AbstractBaseUser, *, recipe_id: int | None = None, dish_key: str | None = None, today=None
+) -> BasketItem | None:
+    """
+    Ligne ouverte de « ta semaine » pour cette recette (ou ce `dish_key`, plat libre compris) : semaine
+    courante, ou datée entre aujourd'hui et aujourd'hui + 7 jours. Préfère la ligne datée la plus proche
+    (aujourd'hui compris), puis une ligne non datée, puis une ligne datée plus tôt dans la semaine.
+    """
+    from .dish_service import dish_key as make_dish_key
+
+    today = today or user_today(user)
+    qs = _open_lines_window(user, today)
+    if recipe_id is not None:
+        candidates = list(qs.filter(recipe_id=recipe_id))
+    elif dish_key:
+        if dish_key.startswith('r-') and dish_key[2:].isdigit():
+            candidates = list(qs.filter(recipe_id=int(dish_key[2:])))
+        else:
+            candidates = [i for i in qs.filter(recipe__isnull=True) if make_dish_key(None, i.label) == dish_key]
+    else:
+        return None
+    if not candidates:
+        return None
+    return min(candidates, key=lambda i: _planned_rank(i, today))
+
+
+@dataclass
+class CookNowResult:
+    item: BasketItem
+    meal_plan: MealPlan
+    recipe_batch: RecipeBatch
+    created_item: bool = False
+    rescheduled: bool = False
+
+
+def _lock_user(user: AbstractBaseUser) -> None:
+    """Sérialise « Cuisiner maintenant » par utilisateur (double tap concurrent → une seule ligne)."""
+    from django.contrib.auth import get_user_model
+
+    get_user_model().objects.select_for_update().filter(id=user.id).first()
+
+
+def prepare_line_for_cooking(user: AbstractBaseUser, item: BasketItem, *, today=None) -> CookNowResult:
+    """
+    Prépare une ligne (avec recette) pour le mode cuisine, aujourd'hui. Idempotent :
+      - déjà datée aujourd'hui → rien ne change ;
+      - non datée ou datée un autre jour → re-datée aujourd'hui via `schedule_item`, créneau « other »
+        (repas à elle, libellé = le plat : jamais mélangée au dîner déjà prévu d'aujourd'hui) ;
+      - batch + repas garantis ; renvoie le batch **présent dans le repas** pour cette recette.
+    """
+    if not item.recipe_id:
+        raise BasketError('This dish has no recipe to cook', 400, 'no_recipe')
+    if item.meal_plan_id and item.meal_plan.confirmed:
+        raise BasketError('This dish is already cooked', 400, 'already_cooked')
+    today = today or user_today(user)
+    rescheduled = False
+    with transaction.atomic():
+        if not item.meal_plan_id or item.meal_plan.date != today:
+            schedule_item(user, item, date=today.isoformat(), meal_time='other')
+            rescheduled = True
+        meal_plan = item.meal_plan
+        mprb = (
+            MealPlanRecipeBatch.objects.filter(meal_plan=meal_plan, recipe_batch__recipe_id=item.recipe_id)
+            .select_related('recipe_batch')
+            .order_by('order', 'id')
+            .first()
+        )
+        if mprb is None:  # repas daté aujourd'hui dont la recette a été retirée ailleurs
+            attach_batch_to_meal_plan(item, meal_plan)
+            mprb = (
+                MealPlanRecipeBatch.objects.filter(meal_plan=meal_plan, recipe_batch__recipe_id=item.recipe_id)
+                .select_related('recipe_batch')
+                .first()
+            )
+        if not item.recipe_batch_id:
+            item.recipe_batch_id = mprb.recipe_batch_id
+            item.save(update_fields=['recipe_batch', 'updated_at'])
+    return CookNowResult(item=item, meal_plan=meal_plan, recipe_batch=mprb.recipe_batch, rescheduled=rescheduled)
+
+
+def cook_now(user: AbstractBaseUser, *, recipe_id=None, basket_item_id=None) -> CookNowResult:
+    """
+    « Cuisiner maintenant » / « Cuisiner (prévu jeudi) » : réutilise la ligne prévue de la recette
+    (`planned_line`) ou, à défaut, crée une ligne datée aujourd'hui (jamais de `MealPlan` nu), puis la
+    prépare pour le mode cuisine. `basket_item_id` force une ligne précise. Idempotent par
+    (utilisateur, recette, jour) : un 2e appel retrouve la ligne datée aujourd'hui.
+    """
+    today = user_today(user)
+    with transaction.atomic():
+        _lock_user(user)
+        if basket_item_id not in (None, ''):
+            item = basket_queryset(user).filter(id=_parse_int(basket_item_id, 'basket_item_id')).first()
+            if item is None:
+                raise BasketError('Basket item not found', 404, 'basket_item_not_found')
+            if item.carried_over_to_id:
+                raise BasketError('This dish was carried over to another week', 400, 'carried_over')
+            return prepare_line_for_cooking(user, item, today=today)
+
+        rid = _parse_int(recipe_id, 'recipe_id')
+        if rid is None:
+            raise BasketError('recipe_id or basket_item_id is required', 400, 'missing_dish')
+        from .recipe_access import usable_recipe
+
+        recipe = usable_recipe(user, rid)
+        if not recipe:
+            raise BasketError(f'Recipe {rid} not found', 404, 'recipe_not_found')
+
+        item = planned_line(user, recipe_id=recipe.id, today=today)
+        created = False
+        if item is None:
+            item = add_item(user, recipe_id=recipe.id, week=today.isoformat())
+            created = True
+        result = prepare_line_for_cooking(user, item, today=today)
+        result.created_item = created
+        return result
+
+
+# ---------------------------------------------------------------------------
 # Report sur la semaine suivante (à la demande, jamais automatique)
 # ---------------------------------------------------------------------------
 def carry_over(user: AbstractBaseUser, *, from_week=None, to_week=None, item_ids=None) -> list[BasketItem]:

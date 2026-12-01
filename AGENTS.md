@@ -258,6 +258,15 @@ séparé de `MealPlan` (dont `date`/`meal_time` restent obligatoires, app 1.0.9 
   (1 par ami et par post, agrégée). Posts : `my_turn_count`, `has_my_turn` (annotations du `PostViewSet`, 0 requête
   par post), `inspired_by`. Envie cuisinée → `Post.inspired_by_post` + notif `a_mon_tour_cooked` à l'auteur.
 - Tests : `recipes/tests/test_mealplan_basket_api.py`, `recipes/tests/test_posts_my_turn_api.py`.
+- HW1 (« Cuisiner maintenant » sans doublon) : `GET /api/basket/planned-for-recipe/?recipe_id=|dish_key=` →
+  `{planned}` = ligne ouverte de la semaine courante ou datée aujourd'hui..+7 j (datée la plus proche, puis non
+  datée, puis datée passée) ; `POST /api/basket/cook-now/ {recipe_id | basket_item_id}` → réutilise cette ligne
+  (re-datée aujourd'hui en créneau `other` si besoin) ou crée une ligne datée aujourd'hui, renvoie
+  `{basket_item, created, rescheduled, meal_plan_id, recipe_batch_id, meal_plan}` (201 si ligne créée). Périmètre
+  des propriétaires : `basket_service.week_owner_ids` (HW3 : foyer). `create-batch-and-associate` et
+  `recipe-batches/{id}/apply-to-dates` passent par `meal_plan_service.place_recipe_in_slot` : recette déjà dans le
+  repas → rien d'ajouté, repas cuisiné/posté → nouveau créneau `other`. Rapport lecture seule :
+  `python manage.py report_duplicate_recipe_in_meals`. Tests : `recipes/tests/test_mealplan_cook_now_api.py`.
 
 ## « Le carnet du plat » et « Classiques de tes amis » (`recipes/services/dish_service.py`)
 
