@@ -144,8 +144,16 @@ def parse_servings(value) -> int | None:
 # Lecture
 # ---------------------------------------------------------------------------
 def basket_queryset(user: AbstractBaseUser) -> QuerySet[BasketItem]:
+    """Lignes de la semaine du foyer (HW3) : les miennes + celles de mes comptes liés (`week_owner_ids`)."""
+    return BasketItem.objects.filter(user_id__in=week_owner_ids(user)).select_related(
+        'user', 'recipe', 'meal_plan', 'inspired_by_post__user', 'recipe_batch'
+    )
+
+
+def own_basket_queryset(user: AbstractBaseUser) -> QuerySet[BasketItem]:
+    """Mes lignes seulement (« À mon tour » reste un geste personnel)."""
     return BasketItem.objects.filter(user=user).select_related(
-        'recipe', 'meal_plan', 'inspired_by_post__user', 'recipe_batch'
+        'user', 'recipe', 'meal_plan', 'inspired_by_post__user', 'recipe_batch'
     )
 
 
@@ -185,7 +193,7 @@ def week_items(user: AbstractBaseUser, week: date_type) -> list[BasketItem]:
 def open_items_count(user: AbstractBaseUser, week: date_type) -> int:
     """Envies ni cuisinées ni reportées d'une semaine (proposition neutre de report, jamais de relance)."""
     return (
-        BasketItem.objects.filter(user=user, week_start=week, carried_over_to__isnull=True)
+        BasketItem.objects.filter(user_id__in=week_owner_ids(user), week_start=week, carried_over_to__isnull=True)
         .exclude(meal_plan__confirmed=True)
         .count()
     )
@@ -202,7 +210,9 @@ def get_item(user: AbstractBaseUser, item_id) -> BasketItem:
 # Écriture : ajout, modification, suppression, ordre
 # ---------------------------------------------------------------------------
 def _next_position(user: AbstractBaseUser, week: date_type) -> int:
-    current = BasketItem.objects.filter(user=user, week_start=week).aggregate(m=Max('position'))['m']
+    """Position en fin de semaine du foyer (les lignes de chacun sont triées ensemble)."""
+    lines = BasketItem.objects.filter(user_id__in=week_owner_ids(user), week_start=week)
+    current = lines.aggregate(m=Max('position'))['m']
     return 0 if current is None else current + 1
 
 
@@ -269,7 +279,7 @@ def parse_excluded_household_ids(value) -> list[int]:
 def week_composition(user: AbstractBaseUser, week: date_type) -> tuple[int, list[int]]:
     """Composition de la semaine : celle de la dernière envie non datée (défaut : foyer complet, 0 invité)."""
     last = (
-        BasketItem.objects.filter(user=user, week_start=week, meal_plan__isnull=True)
+        BasketItem.objects.filter(user_id__in=week_owner_ids(user), week_start=week, meal_plan__isnull=True)
         .order_by('-position', '-id')
         .values('guest_count', 'excluded_household_ids')
         .first()
@@ -301,7 +311,7 @@ def set_week_diners(user: AbstractBaseUser, week: date_type, *, guest_count=...,
     if not values:
         raise BasketError('guest_count or excluded_household_ids is required')
     return BasketItem.objects.filter(
-        user=user, week_start=week, meal_plan__isnull=True, carried_over_to__isnull=True
+        user_id__in=week_owner_ids(user), week_start=week, meal_plan__isnull=True, carried_over_to__isnull=True
     ).update(**values, updated_at=timezone.now())
 
 
@@ -381,7 +391,7 @@ def reorder(user: AbstractBaseUser, week: date_type, item_ids) -> list[BasketIte
         ids = [int(i) for i in item_ids]
     except (TypeError, ValueError) as exc:
         raise BasketError('item_ids must contain integers') from exc
-    items = {i.id: i for i in BasketItem.objects.filter(user=user, week_start=week)}
+    items = {i.id: i for i in BasketItem.objects.filter(user_id__in=week_owner_ids(user), week_start=week)}
     if any(i not in items for i in ids):
         raise BasketError('Some items are not in this week', 400, 'unknown_items')
     ordered = ids + [i for i in sorted(items, key=lambda k: (items[k].position, k)) if i not in ids]
@@ -480,14 +490,23 @@ def schedule_item(
     `meal_plan_id` : rejoint un repas existant de l'utilisateur. Sinon créneau standard : rejoint le
     repas du créneau s'il est libre (recette ajoutée au repas), sinon nouveau créneau « other »
     (jamais de conflit avec l'unicité (user, date, slot_key)).
+
+    Foyer (HW3) : `user` (qui date) peut dater la ligne d'un autre membre. Repas rejoignables : ceux du
+    propriétaire de la ligne et de `user`, et les repas de la semaine du foyer (`owned_or_household_meal_q`),
+    le repas du propriétaire de la ligne d'abord (« jeudi soir » reste un seul repas pour le foyer). Un repas
+    créé appartient au **propriétaire de la ligne**.
     """
+    from recipes.utils import owned_or_household_meal_q
+
+    joinable = owned_or_household_meal_q(user) | Q(user_id=item.user_id)
+    meal_owner_id = item.user_id
     if item.meal_plan_id and item.meal_plan.confirmed:
         raise BasketError('This dish is already cooked', 400, 'already_cooked')
 
     target = None
     mid = _parse_int(meal_plan_id, 'meal_plan_id')
     if mid is not None:
-        target = MealPlan.objects.filter(user=user, id=mid).first()
+        target = MealPlan.objects.filter(joinable, id=mid).first()
         if not target:
             raise BasketError('Meal plan not found', 404, 'meal_plan_not_found')
         if not _meal_is_free(target):
@@ -508,10 +527,14 @@ def schedule_item(
 
         created = False
         if target is None and meal_time in _STANDARD_SLOTS:
-            existing = MealPlan.objects.filter(user=user, date=target_date, slot_key=meal_time).first()
+            candidates = list(MealPlan.objects.filter(joinable, date=target_date, slot_key=meal_time))
+            candidates.sort(key=lambda m: (m.user_id != meal_owner_id, m.user_id != user.id, m.id))
+            existing = next((m for m in candidates if m.user_id == meal_owner_id), None) or next(
+                (m for m in candidates if _meal_is_free(m) and not (m.custom_label or '').strip()), None
+            )
             if existing is None:
                 target = MealPlan.objects.create(
-                    user=user,
+                    user_id=meal_owner_id,
                     date=target_date,
                     meal_time=meal_time,
                     slot_key=meal_time,
@@ -529,7 +552,7 @@ def schedule_item(
                     target = existing
         if target is None:
             target = MealPlan.objects.create(
-                user=user,
+                user_id=meal_owner_id,
                 date=target_date,
                 meal_time='other',
                 slot_key=str(uuid.uuid4()),
@@ -590,13 +613,23 @@ def follow_meal_plan_week(meal_plan: MealPlan) -> int:
 PLANNED_WINDOW_DAYS = 7
 
 
-def week_owner_ids(user: AbstractBaseUser) -> list[int]:
+def week_owner_ids(user: AbstractBaseUser | int | None) -> list[int]:
     """
-    Propriétaires des lignes qui comptent comme « ta semaine » pour la détection d'une recette prévue.
-    HW1 : l'utilisateur seul. HW3 (semaine du foyer) : élargir ici à l'union du foyer (comptes acceptés),
-    sans toucher aux appelants.
+    Propriétaires des lignes de « ta semaine » (HW3, semaine du foyer) : moi + mes liens de foyer **compte**
+    acceptés (`household_service.account_partner_ids`). Source unique de toutes les lectures et écritures
+    du panier (`basket_queryset`), de la détection (`planned_line`, doublons) et de l'accès aux repas du
+    foyer (`recipes.utils.household_week_meal_q`).
+
+    Union à la lecture (option A) : pas d'entité Foyer, chaque ligne garde son propriétaire (`user`).
+    Liens **non transitifs** : A–B et A–C → A voit A+B+C, B voit A+B (pas C), C voit A+C (pas B).
+    Lien en attente, refusé ou retiré, entrée nominative : rien n'est partagé.
     """
-    return [user.id]
+    from accounts.services.household_service import account_partner_ids
+
+    user_id = user if isinstance(user, int) or user is None else user.id
+    if not user_id:
+        return []
+    return [user_id, *account_partner_ids(user_id)]
 
 
 def _open_lines_window(user: AbstractBaseUser, today: date_type) -> QuerySet[BasketItem]:
@@ -819,7 +852,7 @@ def carry_over(
     if target <= source:
         raise BasketError('to_week must be after from_week')
 
-    qs = basket_queryset(user).filter(week_start=source, carried_over_to__isnull=True)
+    qs = basket_queryset(user).filter(week_start=source, carried_over_to__isnull=True)  # semaine du foyer
     qs = qs.exclude(meal_plan__confirmed=True)
     if item_ids is not None:
         if not isinstance(item_ids, list):
@@ -845,7 +878,7 @@ def carry_over(
                 result.merged.append((item, existing))
                 continue
             copy = BasketItem.objects.create(
-                user=user,
+                user_id=item.user_id,  # la copie garde son propriétaire (« ajouté par Pauline »)
                 week_start=target,
                 recipe_id=item.recipe_id,
                 label=item.label,
@@ -973,7 +1006,7 @@ NOT_COOKED = Q(meal_plan__isnull=True) | Q(meal_plan__confirmed=False)
 
 
 def my_turn_items(user: AbstractBaseUser, post: Post) -> QuerySet[BasketItem]:
-    return basket_queryset(user).filter(inspired_by_post=post)
+    return own_basket_queryset(user).filter(inspired_by_post=post)
 
 
 def has_my_turn(user: AbstractBaseUser, post: Post) -> bool:

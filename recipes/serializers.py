@@ -916,6 +916,17 @@ class MealPlanDinersMixin:
         return self._composition(obj).total
 
 
+def _is_household_meal_for_viewer(serializer, obj) -> bool:
+    """`is_household` (HW3) : repas d'un autre membre du foyer, de la semaine partagée → géré comme le sien."""
+    request = serializer.context.get('request')
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated or obj.user_id == user.id:
+        return False
+    from .utils import is_household_meal
+
+    return is_household_meal(user, obj)
+
+
 class MealPlanDetailSerializer(MealPlanDinersMixin, serializers.ModelSerializer):
     """
     Serializer léger pour retrieve - charge seulement les données essentielles
@@ -937,9 +948,12 @@ class MealPlanDetailSerializer(MealPlanDinersMixin, serializers.ModelSerializer)
 
     has_battle_plan = serializers.SerializerMethodField()
 
+    is_household = serializers.SerializerMethodField()
+
     class Meta:
         model = MealPlan
         fields = [
+            'is_household',
             'id',
             'date',
             'meal_time',
@@ -1040,6 +1054,9 @@ class MealPlanDetailSerializer(MealPlanDinersMixin, serializers.ModelSerializer)
                 dates.add(obj.date.isoformat())
         return sorted(list(dates)) if dates else [obj.date.isoformat()]
 
+    def get_is_household(self, obj: MealPlan) -> bool:
+        return _is_household_meal_for_viewer(self, obj)
+
 
 class MealPlanSerializer(MealPlanDinersMixin, serializers.ModelSerializer):
     recipe = RecipeSerializer(read_only=True)  # Garder pour compatibilité (utilisé pour create/update)
@@ -1097,9 +1114,12 @@ class MealPlanSerializer(MealPlanDinersMixin, serializers.ModelSerializer):
     diners = serializers.SerializerMethodField()
     servings_suggested = serializers.SerializerMethodField()
 
+    is_household = serializers.SerializerMethodField()
+
     class Meta:
         model = MealPlan
         fields = [
+            'is_household',
             'id',
             'date',
             'meal_time',
@@ -1434,6 +1454,9 @@ class MealPlanSerializer(MealPlanDinersMixin, serializers.ModelSerializer):
         from .models import MealInvitation
 
         return MealInvitation.objects.filter(meal_plan=obj, invitee=request.user, status='accepted').exists()
+
+    def get_is_household(self, obj: MealPlan) -> bool:
+        return _is_household_meal_for_viewer(self, obj)
 
 
 class MealPlanListSerializer(serializers.ModelSerializer):

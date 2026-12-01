@@ -51,7 +51,7 @@ from recipes.services.meal_plan_service import (
     complete_recipe_batch_workflow,
     infer_meal_time_from_hour,
 )
-from recipes.utils import get_accessible_meal_plan_filter
+from recipes.utils import can_manage_meal_plan, get_accessible_meal_plan_filter
 
 MAX_POST_PHOTOS = 20
 LABEL_MAX_LENGTH = 120
@@ -101,7 +101,19 @@ def pick_meal_plan_for_batch(user_id: int, batch_id: int) -> MealPlan | None:
     """
     base = MealPlan.objects.filter(user_id=user_id, meal_plan_recipe_batches__recipe_batch_id=batch_id).distinct()
     today = timezone.localdate()
-    return base.filter(date__gte=today).order_by('date', 'meal_time').first() or base.order_by('-date', '-id').first()
+    found = base.filter(date__gte=today).order_by('date', 'meal_time').first() or base.order_by('-date', '-id').first()
+    if found is None:
+        # Semaine du foyer (HW3) : je cuisine le plat d'un repas prévu par l'autre membre.
+        from recipes.utils import household_week_meal_q
+
+        household = household_week_meal_q(user_id)
+        if household is not None:
+            shared = MealPlan.objects.filter(household, meal_plan_recipe_batches__recipe_batch_id=batch_id).distinct()
+            found = (
+                shared.filter(date__gte=today).order_by('date', 'meal_time').first()
+                or shared.order_by('-date', '-id').first()
+            )
+    return found
 
 
 def confirm_meal_plan_for_cooked_batch(user: AbstractBaseUser, batch: RecipeBatch) -> MealPlan | None:
@@ -122,8 +134,12 @@ def unconfirm_meal_plans_for_uncooked_batch(user: AbstractBaseUser, batch: Recip
     other_cooked = MealPlanRecipeBatch.objects.filter(
         meal_plan_id=OuterRef('pk'), recipe_batch__is_cooked=True
     ).exclude(recipe_batch_id=batch.id)
+    from recipes.utils import owned_or_household_meal_q
+
     qs = (
-        MealPlan.objects.filter(user=user, confirmed=True, meal_plan_recipe_batches__recipe_batch_id=batch.id)
+        MealPlan.objects.filter(
+            owned_or_household_meal_q(user), confirmed=True, meal_plan_recipe_batches__recipe_batch_id=batch.id
+        )
         .annotate(_has_post=Exists(Post.objects.filter(meal_plan_id=OuterRef('pk'))))
         .annotate(_other_cooked=Exists(other_cooked))
         .filter(_has_post=False, _other_cooked=False)
@@ -511,8 +527,9 @@ def log_cooked(
         meal_plan = MealPlan.objects.filter(get_accessible_meal_plan_filter(user), id=mid).first()
         if not meal_plan:
             raise CookedError('Meal plan not found', 404, 'meal_plan_not_found')
-        if meal_plan.user_id != user.id:
+        if not can_manage_meal_plan(user, meal_plan):
             # Invité : on ne modifie pas le repas de l'hôte ; l'app logue sans meal_plan_id.
+            # Membre du foyer (HW3) : repas de la semaine partagée → il le cuisine (le post est le sien).
             raise CookedError('Only the meal plan owner can log it as cooked', 403, 'not_meal_plan_owner')
 
     basket_item = None
@@ -877,7 +894,7 @@ def _log_menu(
         meal_plan = MealPlan.objects.filter(get_accessible_meal_plan_filter(user), id=mid).first()
         if not meal_plan:
             raise CookedError('Meal plan not found', 404, 'meal_plan_not_found')
-        if meal_plan.user_id != user.id:
+        if not can_manage_meal_plan(user, meal_plan):
             raise CookedError('Only the meal plan owner can log it as cooked', 403, 'not_meal_plan_owner')
 
     if meal_time not in (None, ''):
@@ -999,7 +1016,11 @@ def _basket_item_or_error(user, basket_item_id, **match):
 
 def _link_basket_item_to_existing(basket_item, post: Post) -> None:
     """Plat déjà logué aujourd'hui (double tap, autre chemin) : l'envie est cochée sur ce repas."""
-    if basket_item is None or not post.meal_plan_id or post.meal_plan.user_id != basket_item.user_id:
+    if basket_item is None or not post.meal_plan_id:
+        return
+    from recipes.services.basket_service import week_owner_ids
+
+    if post.meal_plan.user_id not in week_owner_ids(basket_item.user_id):  # repas du foyer (HW3) compris
         return
     if basket_item.meal_plan_id is None:
         from recipes.services.basket_service import mark_item_cooked
@@ -1079,7 +1100,10 @@ def _redate_basket_item(user, basket_item, cooked_on, meal_time: str) -> MealPla
     from recipes.services.basket_service import BasketError, schedule_item
 
     slot = meal_time if meal_time in _STANDARD_SLOTS else 'other'
-    if slot != 'other' and MealPlan.objects.filter(user=user, date=cooked_on, slot_key=slot).exists():
+    from recipes.services.basket_service import week_owner_ids
+
+    owners = week_owner_ids(user)  # foyer (HW3) : jamais mélangé au dîner prévu de l'autre non plus
+    if slot != 'other' and MealPlan.objects.filter(user_id__in=owners, date=cooked_on, slot_key=slot).exists():
         slot = 'other'
     try:
         schedule_item(user, basket_item, date=cooked_on.isoformat(), meal_time=slot)
@@ -1093,9 +1117,11 @@ def _restore_redated_item(user, state: dict | None) -> None:
     previous = (state or {}).get('redated_from')
     if not previous or not state.get('id'):
         return
-    from recipes.services.basket_service import BasketError, schedule_item
+    from recipes.services.basket_service import BasketError, schedule_item, week_owner_ids
 
-    item = BasketItem.objects.filter(id=state['id'], user=user).select_related('meal_plan').first()
+    item = (
+        BasketItem.objects.filter(id=state['id'], user_id__in=week_owner_ids(user)).select_related('meal_plan').first()
+    )
     if item is None or (item.meal_plan_id and item.meal_plan.confirmed):
         return
     try:

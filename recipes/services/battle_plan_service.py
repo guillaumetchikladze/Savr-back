@@ -108,7 +108,11 @@ def _anchor(user, moment, default_day: date_type | None) -> datetime | None:
 # Chargement des recettes
 # ---------------------------------------------------------------------------
 def visible_recipes(user: AbstractBaseUser):
-    return Recipe.objects.filter(Q(is_public=True) | Q(created_by=user) | get_invited_recipe_filter(user))
+    from recipes.utils import household_recipe_filter
+
+    access = Q(is_public=True) | Q(created_by=user) | get_invited_recipe_filter(user)
+    household = household_recipe_filter(user)  # semaine du foyer (HW3)
+    return Recipe.objects.filter(access | household if household is not None else access)
 
 
 def _is_staple(ingredient) -> bool:

@@ -51,9 +51,77 @@ def get_batch_portions(meal_plan, mprb, people_count=None):
     return get_meal_plan_people_count(meal_plan)
 
 
-def get_accessible_meal_plan_filter(user):
+def household_week_meal_q(user):
     """
-    Q object : meal plans accessibles (propriétaire OU invité accepted/pending).
+    Repas de la semaine du foyer (HW3, `.claude-work/specs/household-week.md`) **d'un autre** membre :
+    repas d'un compte lié à `user` (lien de foyer accepté) qui porte au moins une ligne de la semaine du
+    foyer (`BasketItem` d'un compte du foyer). Les autres repas du partenaire (sans ligne) restent privés.
+    `None` si `user` n'a aucun compte lié (aucune requête de plus dans les filtres).
+    Pas de transitivité : seuls « moi + mes liens acceptés » (`basket_service.week_owner_ids`).
+    """
+    from django.db.models import Exists, OuterRef
+
+    from .models import BasketItem
+    from .services.basket_service import week_owner_ids
+
+    user_id = user if isinstance(user, int) else getattr(user, 'id', None)
+    owner_ids = week_owner_ids(user_id)
+    partners = [i for i in owner_ids if i != user_id]
+    if not partners:
+        return None
+    lines = BasketItem.objects.filter(meal_plan_id=OuterRef('pk'), user_id__in=owner_ids)
+    return Q(user_id__in=partners) & Exists(lines)
+
+
+def owned_or_household_meal_q(user):
+    """Repas que `user` peut gérer comme le sien : les siens + ceux de la semaine du foyer (HW3)."""
+    user_id = user if isinstance(user, int) else user.id
+    q = Q(user_id=user_id)
+    household = household_week_meal_q(user_id)
+    return q | household if household is not None else q
+
+
+def is_household_meal(user, meal_plan) -> bool:
+    """Repas d'un autre membre du foyer, de la semaine partagée (HW3) : même droits que le propriétaire."""
+    from .models import MealPlan
+
+    if meal_plan is None or meal_plan.user_id == user.id:
+        return False
+    household = household_week_meal_q(user)
+    return household is not None and MealPlan.objects.filter(household, id=meal_plan.id).exists()
+
+
+def can_manage_meal_plan(user, meal_plan) -> bool:
+    """Propriétaire, ou membre du foyer pour un repas de la semaine partagée (jamais un simple invité)."""
+    return meal_plan is not None and (meal_plan.user_id == user.id or is_household_meal(user, meal_plan))
+
+
+def household_recipe_filter(user):
+    """
+    Recettes (même privées) des lignes et repas de la semaine du foyer (HW3) : un membre du foyer ouvre et
+    cuisine la recette que l'autre a prévue. `None` sans compte lié.
+    """
+    from .models import BasketItem, MealPlan, MealPlanRecipeBatch
+    from .services.basket_service import week_owner_ids
+
+    owner_ids = week_owner_ids(user)
+    if len(owner_ids) < 2:
+        return None
+    household = household_week_meal_q(user)
+    in_lines = BasketItem.objects.filter(user_id__in=owner_ids, recipe__isnull=False).values('recipe_id')
+    in_meals = MealPlanRecipeBatch.objects.filter(meal_plan__in=MealPlan.objects.filter(household)).values(
+        'recipe_batch__recipe_id'
+    )
+    return Q(id__in=in_lines) | Q(id__in=in_meals)
+
+
+def get_accessible_meal_plan_filter(user, *, household=True):
+    """
+    Q object : meal plans accessibles (propriétaire OU invité accepted/pending OU, `household`, repas de la
+    semaine du foyer d'un compte lié : `household_week_meal_q`, HW3).
+
+    `household=False` pour les **listes** (planning, carnet, candidats à publier…) : un membre du foyer voit
+    et gère les repas de la semaine partagée par leur id, sans qu'ils deviennent « les siens » ailleurs.
 
     Utilise Exists (pas de JOIN invitations) pour éviter DISTINCT / row explosion.
     Préférer get_accessible_meal_plans_queryset() pour les listes bornées par date.
@@ -67,7 +135,12 @@ def get_accessible_meal_plan_filter(user):
         invitee=user,
         status__in=['accepted', 'pending'],
     )
-    return Q(user=user) | Exists(invited)
+    q = Q(user=user) | Exists(invited)
+    if household:
+        household_q = household_week_meal_q(user)
+        if household_q is not None:
+            q |= household_q
+    return q
 
 
 def get_accessible_meal_plans_queryset(user, date_gte=None, date_lte=None):

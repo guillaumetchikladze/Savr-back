@@ -145,11 +145,14 @@ from .serializers import (
 )
 from .tasks import process_recipe_import
 from .utils import (
+    can_manage_meal_plan,
     get_accessible_meal_plan_filter,
     get_accessible_meal_plans_queryset,
     get_invited_recipe_filter,
+    household_recipe_filter,
     meal_plan_slot_api_fields,
     merge_date_bounds,
+    owned_or_household_meal_q,
     shopping_list_item_quantity_is_stale,
 )
 
@@ -1040,9 +1043,11 @@ class RecipeViewSet(viewsets.ModelViewSet):
             if self.action in list_actions:
                 queryset = Recipe.objects.filter(Q(is_public=True) | Q(created_by=user))
             else:
-                queryset = Recipe.objects.filter(
-                    Q(is_public=True) | Q(created_by=user) | get_invited_recipe_filter(user)
-                ).distinct()
+                access = Q(is_public=True) | Q(created_by=user) | get_invited_recipe_filter(user)
+                household = household_recipe_filter(user)  # recettes de la semaine du foyer (HW3)
+                if household is not None:
+                    access |= household
+                queryset = Recipe.objects.filter(access).distinct()
         else:
             queryset = Recipe.objects.filter(is_public=True)
 
@@ -2271,7 +2276,10 @@ class MealPlanViewSet(viewsets.ModelViewSet):
         if date_gte or date_lte:
             qs = get_accessible_meal_plans_queryset(self.request.user, date_gte, date_lte)
         else:
-            qs = MealPlan.objects.filter(get_accessible_meal_plan_filter(self.request.user))
+            # Repas de la semaine du foyer (HW3) : accessibles par leur id (détail, actions), pas listés.
+            qs = MealPlan.objects.filter(
+                get_accessible_meal_plan_filter(self.request.user, household=bool(getattr(self, 'detail', False)))
+            )
 
         # Exclure les meal plans déjà dans une shopping list non archivée
         exclude_in_shopping_list = self.request.query_params.get('exclude_in_shopping_list')
@@ -2450,7 +2458,7 @@ class MealPlanViewSet(viewsets.ModelViewSet):
         today = timezone.localdate()
         start_date = today - timedelta(days=days)
 
-        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user)
+        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user, household=False)
 
         qs = (
             MealPlan.objects.filter(accessible_meal_plan_filter)
@@ -2800,7 +2808,7 @@ class MealPlanViewSet(viewsets.ModelViewSet):
         # 2. OU batches liés à des meal plans accessibles ET is_cooked=True
         # Cela garantit que tous les batches cuisinés de l'utilisateur sont retournés,
         # même s'ils ne sont plus liés à un meal plan accessible
-        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user)
+        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user, household=False)
         qs = (
             RecipeBatch.objects.filter(recipe__isnull=False)
             .filter(
@@ -3333,7 +3341,7 @@ class MealPlanViewSet(viewsets.ModelViewSet):
         aucune modification). Un post non publié existant (log « J'ai cuisiné » privé) est réutilisé.
         """
         meal_plan = self.get_object()
-        if meal_plan.user_id != request.user.id:
+        if not can_manage_meal_plan(request.user, meal_plan):  # propriétaire ou foyer (HW3)
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
         def bad_request(message, code=status.HTTP_400_BAD_REQUEST):
@@ -3772,7 +3780,7 @@ class MealPlanViewSet(viewsets.ModelViewSet):
             'dinner': 20,
         }
 
-        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user)
+        accessible_meal_plan_filter = get_accessible_meal_plan_filter(request.user, household=False)
         mprbs = (
             MealPlanRecipeBatch.objects.filter(
                 meal_plan__in=MealPlan.objects.filter(accessible_meal_plan_filter),
@@ -5689,8 +5697,8 @@ class PostViewSet(viewsets.ModelViewSet):
             return Response({'error': 'meal_plan_id is required'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            meal_plan = MealPlan.objects.get(id=meal_plan_id, user=request.user)
-        except MealPlan.DoesNotExist:
+            meal_plan = MealPlan.objects.filter(owned_or_household_meal_q(request.user)).get(id=meal_plan_id)
+        except (MealPlan.DoesNotExist, ValueError, TypeError):
             return Response({'error': 'Meal plan not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Vérifier que la photo est fournie
@@ -5798,8 +5806,8 @@ class PostViewSet(viewsets.ModelViewSet):
             return Response({'error': 'meal_plan_id is required'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            meal_plan = MealPlan.objects.get(id=meal_plan_id, user=request.user)
-        except MealPlan.DoesNotExist:
+            meal_plan = MealPlan.objects.filter(owned_or_household_meal_q(request.user)).get(id=meal_plan_id)
+        except (MealPlan.DoesNotExist, ValueError, TypeError):
             return Response({'error': 'Meal plan not found'}, status=status.HTTP_404_NOT_FOUND)
 
         photos_qs = PostPhoto.objects.filter(meal_plan=meal_plan)
@@ -5939,7 +5947,7 @@ class PostViewSet(viewsets.ModelViewSet):
 
         if post.meal_plan_id:
             complete_meal_plan_batches_for_publish(user, post.meal_plan)
-            if post.meal_plan.user_id == user.id and not post.meal_plan.confirmed:
+            if not post.meal_plan.confirmed and can_manage_meal_plan(user, post.meal_plan):
                 MealPlan.objects.filter(pk=post.meal_plan_id).update(confirmed=True)
         elif post.recipe_batch_id:
             complete_recipe_batch_workflow(user, post.recipe_batch)
@@ -6046,7 +6054,10 @@ class PostViewSet(viewsets.ModelViewSet):
 
         if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
             return 'changes must be a list of {recipe_batch_id, changes}'
-        if not post.meal_plan_id or post.meal_plan.user_id != post.user_id:
+        from .services.basket_service import week_owner_ids
+
+        # Repas de la semaine du foyer (HW3) : le post peut être d'un autre membre que le propriétaire du repas.
+        if not post.meal_plan_id or post.meal_plan.user_id not in week_owner_ids(post.user_id):
             return 'This post has no recipe to change' if items else None
         by_batch = {}
         for it in items:
@@ -6726,7 +6737,7 @@ class ShoppingListViewSet(viewsets.ModelViewSet):
         except (MealPlan.DoesNotExist, ValueError, TypeError):
             return Response({'error': 'Meal plan not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        if meal_plan.user_id != request.user.id:
+        if not can_manage_meal_plan(request.user, meal_plan):  # propriétaire ou foyer (HW3)
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
         recipe_batch_ids = request.data.get('recipe_batch_ids')

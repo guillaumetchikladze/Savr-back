@@ -130,6 +130,23 @@ def household_member_ids_map(user_ids) -> dict[int, set[int]]:
     return result
 
 
+def account_partner_ids(user_id: int | None) -> list[int]:
+    """
+    Comptes liés à `user_id` dans son foyer (liens **acceptés**, dans les deux sens ; 1 requête). Sert à la
+    semaine du foyer (HW3, `basket_service.week_owner_ids`) : les entrées nominatives et les demandes en
+    attente ne partagent rien. Pas de transitivité : A–B et A–C ne lient pas B et C.
+    """
+    if not user_id:
+        return []
+    ids: set[int] = set()
+    for owner_id, member_id in HouseholdMember.objects.filter(
+        Q(owner_id=user_id) | Q(user_id=user_id), status=ACCEPTED, user__isnull=False
+    ).values_list('owner_id', 'user_id'):
+        ids.add(member_id if owner_id == user_id else owner_id)
+    ids.discard(user_id)
+    return sorted(ids)
+
+
 # ---------------------------------------------------------------------------
 # Payloads
 # ---------------------------------------------------------------------------

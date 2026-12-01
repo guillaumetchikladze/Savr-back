@@ -43,7 +43,7 @@ def get_meal_plans_for_user(
     start_date: str,
     end_date: str,
 ) -> list[MealPlanSummary]:
-    accessible_filter = get_accessible_meal_plan_filter(user)
+    accessible_filter = get_accessible_meal_plan_filter(user, household=False)  # liste : ses repas + invitations
     qs = (
         MealPlan.objects.filter(accessible_filter)
         .filter(date__gte=start_date, date__lte=end_date)
@@ -239,7 +239,9 @@ def remove_recipe_from_meal_plan(
     meal_plan = MealPlan.objects.filter(id=meal_plan_id).first()
     if not meal_plan:
         raise ValueError('Meal plan introuvable.')
-    if meal_plan.user_id != user.id:
+    from recipes.utils import can_manage_meal_plan
+
+    if not can_manage_meal_plan(user, meal_plan):  # propriétaire, ou foyer (HW3) sur la semaine partagée
         raise PermissionError('Seul le propriétaire peut retirer une recette.')
 
     mprb = (

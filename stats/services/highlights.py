@@ -433,7 +433,9 @@ def preview_cooked(user, data) -> dict:
         meal_plan = MealPlan.objects.filter(get_accessible_meal_plan_filter(user), id=mid).first()
         if not meal_plan:
             raise CookedError('Meal plan not found', 404, 'meal_plan_not_found')
-        if meal_plan.user_id != user.id:
+        from recipes.utils import can_manage_meal_plan
+
+        if not can_manage_meal_plan(user, meal_plan):  # foyer (HW3) : repas de la semaine partagée
             raise CookedError('Only the meal plan owner can log it as cooked', 403, 'not_meal_plan_owner')
     if data.get('basket_item_id') not in (None, ''):
         from recipes.services.cooked_service import _basket_item_or_error

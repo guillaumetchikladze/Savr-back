@@ -19,6 +19,10 @@ API du panier « Cette semaine » (envies non datées). Contrat front : `.claude
 
 Cuisiner une envie : `POST /posts/cooked/` avec `basket_item_id` (flux « J'ai cuisiné » canonique).
 « À mon tour » : `POST|DELETE /posts/{id}/my-turn/` (PostViewSet).
+
+Semaine du foyer (HW3) : toutes ces routes lisent et modifient la semaine de « moi + mes liens de foyer
+compte acceptés » (`basket.week_owner_ids`) ; une ligne d'un autre membre s'ouvre par son id (404 sinon),
+porte `added_by` et garde son propriétaire.
 """
 
 from __future__ import annotations
@@ -63,6 +67,19 @@ def _basket_errors(view):
             return Response({'error': exc.message, 'code': exc.code}, status=exc.status_code)
 
     return wrapper
+
+
+def added_by_payload(item, request, context: dict | None = None) -> dict | None:
+    """
+    « ajouté par Pauline » (HW3, semaine du foyer) : l'auteur de la ligne quand ce n'est pas le lecteur,
+    `null` sinon (cas courant, aucune requête). `first_name` pour l'étiquette, `display_name` en secours.
+    """
+    if not item.user_id or item.user_id == request.user.id:
+        return None
+    author = item.user
+    data = dict(UserLightSerializer(author, context=context if context is not None else {'request': request}).data)
+    data['first_name'] = (author.first_name or '').strip()
+    return data
 
 
 def basket_item_payload(
@@ -126,6 +143,7 @@ def basket_item_payload(
             else None
         ),
         'carried_over_to_id': item.carried_over_to_id,
+        'added_by': added_by_payload(item, request, context),
         'created_at': item.created_at.isoformat(),
     }
 
@@ -148,6 +166,7 @@ def planned_payload(item, request, today) -> dict:
         'meal_plan_id': meal_plan.id if meal_plan else None,
         'recipe_batch_id': item.recipe_batch_id,
         'user_id': item.user_id,
+        'added_by': added_by_payload(item, request),
     }
 
 
@@ -319,7 +338,9 @@ class BasketViewSet(viewsets.ViewSet):
         target_date = basket._parse_date(day, 'date')
         raw_meal_time = str(data.get('meal_time') or 'dinner').strip().lower()
         meal_time = raw_meal_time if raw_meal_time in basket._MEAL_TIMES else 'dinner'
-        qs = BasketItem.objects.filter(user=user, meal_plan__date=target_date, meal_plan__confirmed=False)
+        qs = BasketItem.objects.filter(
+            user_id__in=basket.week_owner_ids(user), meal_plan__date=target_date, meal_plan__confirmed=False
+        )
         if recipe_id is not None:
             qs = qs.filter(recipe_id=recipe_id)
         else:
@@ -329,7 +350,7 @@ class BasketViewSet(viewsets.ViewSet):
             qs = qs.filter(recipe_id__isnull=True, label=label)
         return (
             qs.filter(Q(meal_plan__meal_time=meal_time) | Q(meal_plan__slot_key=meal_time))
-            .select_related('recipe', 'meal_plan', 'recipe_batch', 'inspired_by_post')
+            .select_related('user', 'recipe', 'meal_plan', 'recipe_batch', 'inspired_by_post')
             .first()
         )
 

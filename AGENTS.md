@@ -267,6 +267,16 @@ séparé de `MealPlan` (dont `date`/`meal_time` restent obligatoires, app 1.0.9 
   `recipe-batches/{id}/apply-to-dates` passent par `meal_plan_service.place_recipe_in_slot` : recette déjà dans le
   repas → rien d'ajouté, repas cuisiné/posté → nouveau créneau `other`. Rapport lecture seule :
   `python manage.py report_duplicate_recipe_in_meals`. Tests : `recipes/tests/test_mealplan_cook_now_api.py`.
+- HW3 (semaine du foyer) : `basket_service.week_owner_ids(user)` = moi + mes liens de foyer **compte acceptés**
+  (`household_service.account_partner_ids`, non transitif) ; `basket_queryset` (toutes les lectures et écritures
+  par id, 404 hors foyer), positions, en-tête `diners`, report, courses, doublons (409) et `planned_line` passent
+  par là. Une ligne garde son propriétaire (`user`) ; `added_by` (UserLight + `first_name`) seulement si ce n'est
+  pas le lecteur. « À mon tour » reste personnel (`own_basket_queryset`). Repas : `recipes.utils.household_week_meal_q`
+  (repas d'un compte lié portant une ligne du foyer) ajouté à `get_accessible_meal_plan_filter` (objet par id ;
+  `household=False` pour les listes : planning, carnet, candidats à publier, chat) ; contrôles « propriétaire » →
+  `can_manage_meal_plan` (log cuisiné, publier, photos, retirer une recette, courses d'un repas) ; recettes privées
+  des lignes/repas du foyer utilisables (`household_recipe_filter`). Dater crée le repas au nom du propriétaire de
+  la ligne et rejoint le repas du foyer du même créneau. Tests : `recipes/tests/test_mealplan_hw3_api.py`.
 
 ## « Le carnet du plat » et « Classiques de tes amis » (`recipes/services/dish_service.py`)
 
@@ -356,6 +366,7 @@ Le foyer est réglé une fois et inclus par défaut dans chaque repas / envie, s
   courses) ; ne jamais recalculer `1 + participants + guest_count` ailleurs. Payloads : `diners`, `servings_suggested`.
 - Envie non datée : `servings` vide = ses convives ; `POST /api/basket/diners/` = en-tête « Pour N » de la semaine.
 - Foyer jamais compté comme convive (stats, badge « Hôte », ardoise) ; lien modifié → signaux `stats`.
+- Semaine du foyer (HW3) : les comptes liés acceptés partagent une seule semaine et ses repas (voir « Panier »).
 - Tests : `recipes/tests/test_mealplan_household_api.py`, `stats/tests/test_stats_*` (foyer).
 
 ## Densité : « Tes amis avant ton premier plat » (invitations, onboarding social, Suggestions)

@@ -6,7 +6,8 @@ le panier ni dans un repas (son titre, ses ingrédients et ses étapes ressortir
 la liste de courses ou le plan de bataille). Recette utilisable si au moins un de :
 
 - publique ou à soi, ou d'un repas auquel on est invité (mêmes règles que `GET /api/recipes/<id>/`) ;
-- déjà dans son panier ou dans un de ses repas (envie reprise, « À mon tour ») ;
+- déjà dans son panier ou dans un de ses repas (envie reprise, « À mon tour ») — semaine du foyer comprise
+  (lignes et repas de ses comptes liés, HW3) ;
 - plat d'un post que l'on peut voir (`post_visibility.visible_posts`, cf. « À mon tour »).
 
 Sinon : même réponse qu'un id inexistant (pas d'oracle d'existence).
@@ -57,9 +58,17 @@ def usable_recipe(user: AbstractBaseUser, recipe_id: int, *, only: tuple[str, ..
         return recipe
     if Recipe.objects.filter(get_invited_recipe_filter(user), id=recipe_id).exists():
         return recipe
-    if BasketItem.objects.filter(user=user, recipe_id=recipe_id).exists():
+    from recipes.utils import household_recipe_filter
+
+    from .basket_service import week_owner_ids
+
+    # Semaine du foyer (HW3) : lignes et repas de mes comptes liés comptent comme les miens.
+    if BasketItem.objects.filter(user_id__in=week_owner_ids(user), recipe_id=recipe_id).exists():
         return recipe
     if MealPlanRecipeBatch.objects.filter(meal_plan__user=user, recipe_batch__recipe_id=recipe_id).exists():
+        return recipe
+    household = household_recipe_filter(user)
+    if household is not None and Recipe.objects.filter(household, id=recipe_id).exists():
         return recipe
     in_visible_post = (
         visible_posts(user)
