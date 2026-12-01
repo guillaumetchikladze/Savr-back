@@ -3280,9 +3280,9 @@ class MealPlanViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['patch'], url_path='update-composer-slot')
     def update_composer_slot_action(self, request, pk=None):
-        """Met à jour date/créneau d'un slot draft composeur."""
+        """Met à jour date/créneau d'un slot draft composeur (propriétaire ou foyer, HW3b)."""
         meal_plan = self.get_object()
-        if meal_plan.user_id != request.user.id:
+        if not can_manage_meal_plan(request.user, meal_plan):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
         date_str = request.data.get('date')
         meal_time = request.data.get('meal_time')

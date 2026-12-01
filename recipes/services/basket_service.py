@@ -34,7 +34,7 @@ from datetime import timedelta
 
 from django.contrib.auth.models import AbstractBaseUser
 from django.db import transaction
-from django.db.models import Count, Max, Q, QuerySet
+from django.db.models import Count, Exists, Max, OuterRef, Q, QuerySet
 from django.utils import timezone
 
 from recipes.models import (
@@ -581,6 +581,30 @@ def schedule_item(
             item.position = _next_position(user, new_week)
         item.save()
     return item
+
+
+def separate_weeks(user_a_id: int, user_b_id: int) -> int:
+    """
+    Lien de foyer retiré (HW3b) : une ligne de A (ou B) datée sur un repas **de l'autre**, non cuisiné et
+    non posté, est détachée de ce repas puis re-datée sur un repas du propriétaire de la ligne (même date,
+    même créneau ; `schedule_item`) : elle reste datée et visible chez son propriétaire. Les repas
+    cuisinés / postés ne bougent pas (historique). À appeler **après** la suppression du lien.
+    Retourne le nombre de lignes déplacées.
+    """
+    pairs = Q(user_id=user_a_id, meal_plan__user_id=user_b_id) | Q(user_id=user_b_id, meal_plan__user_id=user_a_id)
+    items = list(
+        BasketItem.objects.filter(pairs, meal_plan__confirmed=False)
+        .exclude(Exists(Post.objects.filter(meal_plan_id=OuterRef('meal_plan_id'))))
+        .select_related('meal_plan', 'user')
+    )
+    moved = 0
+    with transaction.atomic():
+        for item in items:
+            meal = item.meal_plan
+            slot = meal.slot_key if meal.slot_key in _STANDARD_SLOTS else 'other'
+            schedule_item(item.user, item, date=meal.date, meal_time=slot)
+            moved += 1
+    return moved
 
 
 def unschedule_item(item: BasketItem) -> BasketItem:

@@ -290,7 +290,10 @@ def propose_meal_deletion_data(
     )
     if not meal_plan:
         raise ValueError('Meal plan introuvable ou inaccessible.')
-    if meal_plan.user_id != user.id:
+    from recipes.utils import can_manage_meal_plan
+
+    # Propriétaire, ou membre du foyer sur un repas de la semaine partagée (HW3b) ; jamais un simple invité.
+    if not can_manage_meal_plan(user, meal_plan):
         raise PermissionError('Seul le propriétaire peut supprimer une recette du créneau.')
 
     mprb = next(
@@ -685,9 +688,15 @@ def update_composer_slot(
     update_scheduled_time: bool = False,
     slot_label: str | None = None,
 ) -> CreateMealPlanSlotResult:
-    """Met à jour date/créneau d'un slot draft composeur (photos conservées sur le même meal_plan)."""
-    meal_plan = MealPlan.objects.filter(user=user, id=meal_plan_id).first()
-    if not meal_plan:
+    """
+    Met à jour date/créneau d'un slot draft composeur (photos conservées sur le même meal_plan).
+    Foyer (HW3b) : un membre du foyer peut déplacer / éditer un repas de la semaine partagée
+    (`can_manage_meal_plan`) ; le créneau reste unique par (propriétaire du repas, date, slot_key).
+    """
+    from recipes.utils import can_manage_meal_plan
+
+    meal_plan = MealPlan.objects.filter(id=meal_plan_id).first()
+    if not meal_plan or not can_manage_meal_plan(user, meal_plan):
         raise ValueError('Meal plan introuvable.')
     if meal_plan.confirmed:
         raise ValueError('Ce repas est déjà confirmé.')
@@ -700,7 +709,7 @@ def update_composer_slot(
         raise ValueError('date invalide (attendu YYYY-MM-DD).') from exc
 
     resolved_meal_time, slot_key, custom_label = _resolve_composer_slot_key(
-        user, target_date, meal_time, exclude_meal_plan_id=meal_plan.id
+        meal_plan.user, target_date, meal_time, exclude_meal_plan_id=meal_plan.id
     )
 
     meal_plan.date = target_date

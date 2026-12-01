@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from notifications.services import notify
 
+from .. import household_cache
 from ..blocks import are_blocked_either_way
 from ..models import Follow, HouseholdMember
 
@@ -138,13 +139,18 @@ def account_partner_ids(user_id: int | None) -> list[int]:
     """
     if not user_id:
         return []
+    cached = household_cache.get(user_id)  # mémo par requête HTTP (middleware), vidé à chaque écriture de lien
+    if cached is not None:
+        return list(cached)
     ids: set[int] = set()
     for owner_id, member_id in HouseholdMember.objects.filter(
         Q(owner_id=user_id) | Q(user_id=user_id), status=ACCEPTED, user__isnull=False
     ).values_list('owner_id', 'user_id'):
         ids.add(member_id if owner_id == user_id else owner_id)
     ids.discard(user_id)
-    return sorted(ids)
+    result = sorted(ids)
+    household_cache.put(user_id, result)
+    return list(result)
 
 
 # ---------------------------------------------------------------------------
@@ -292,12 +298,23 @@ def _removable(user):
     return HouseholdMember.objects.filter(Q(owner=user) | Q(user=user, status=ACCEPTED))
 
 
+def _separate_weeks(user_a_id: int, user_b_id: int) -> None:
+    """Lien de foyer retiré (HW3b) : les lignes datées sur le repas de l'autre repassent sur un repas à soi."""
+    from recipes.services.basket_service import separate_weeks
+
+    separate_weeks(user_a_id, user_b_id)
+
+
 @transaction.atomic
 def remove_entry(user, entry_id) -> None:
     row = _removable(user).filter(id=entry_id).first()
     if not row:
         raise HouseholdError('Household member not found', 404, 'not_found')
+    was_account_link = row.user_id is not None and row.status == ACCEPTED
+    owner_id, member_id = row.owner_id, row.user_id
     row.delete()  # caches stats / ardoises : signaux `stats` (HouseholdMember)
+    if was_account_link:
+        _separate_weeks(owner_id, member_id)
 
 
 @transaction.atomic
@@ -312,8 +329,11 @@ def sever_household(user_a, user_b) -> int:
             Q(owner_id=user_a.id, user_id=user_b.id) | Q(owner_id=user_b.id, user_id=user_a.id)
         )
     )
+    was_linked = any(r.status == ACCEPTED for r in rows)
     for row in rows:
         row.delete()
+    if was_linked:
+        _separate_weeks(user_a.id, user_b.id)
     return len(rows)
 
 
