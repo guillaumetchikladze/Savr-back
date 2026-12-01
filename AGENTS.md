@@ -277,6 +277,16 @@ séparé de `MealPlan` (dont `date`/`meal_time` restent obligatoires, app 1.0.9 
   `can_manage_meal_plan` (log cuisiné, publier, photos, retirer une recette, courses d'un repas) ; recettes privées
   des lignes/repas du foyer utilisables (`household_recipe_filter`). Dater crée le repas au nom du propriétaire de
   la ligne et rejoint le repas du foyer du même créneau. Tests : `recipes/tests/test_mealplan_hw3_api.py`.
+- HW4 (« On reçoit », `recipes/services/hosting_service.py`) : `PUT /api/basket/{id}/guests/ {user_ids, guest_count?}`
+  sur une ligne **datée** (400 `not_dated`, repas cuisiné 400 `already_cooked`, géré par `can_manage_meal_plan`) :
+  amis = `guest_candidates` sans le foyer (ni celui de l'hôte, ni celui de qui édite ; autres ids →
+  `ignored_user_ids`) → `MealInvitation` **acceptée** d'office (`source='direct'`, jamais `pending`), notif
+  `meal_hosted` (« Chez Guillaume · jeudi soir » / « Guillaume t’invite jeudi soir. … », inbox `meal_hosted`) ;
+  ami retiré → invitation **supprimée** ; ancienne `pending` → acceptée sans notif ; `declined` re-sélectionnée →
+  acceptée + notifiée. `GET /api/basket/` : `hosted_by_others` (invitations acceptées du lecteur seul, repas non
+  cuisinés d'un autre foyer dans la semaine) — hors lignes, doublons, courses. « Je ne viens pas » =
+  `POST /api/meal-invitations/{id}/decline/` (pending ou accepted → declined, idempotent, hôte non notifié).
+  `diners.invited_*` portent `first_name`. Tests : `recipes/tests/test_mealplan_hw4_api.py`.
 
 ## « Le carnet du plat » et « Classiques de tes amis » (`recipes/services/dish_service.py`)
 

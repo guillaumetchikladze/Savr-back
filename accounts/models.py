@@ -222,6 +222,7 @@ class Notification(models.Model):
         ('table_invitation', 'Invitation à une tablée'),
         ('table_joined', 'Tablée : nouveau membre'),
         ('post_guest', 'Ajouté·e comme convive d’un plat'),
+        ('meal_hosted', 'Invité·e à un repas (« On reçoit »)'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications', verbose_name='Utilisateur')

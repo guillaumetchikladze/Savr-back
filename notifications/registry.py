@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from django.conf import settings
 
-from .text import excerpt, meal_moment, people, plural, quoted
+from .text import day_part, excerpt, meal_moment, people, plural, quoted
 
 # ---------------------------------------------------------------------------
 # Catégories (réglages utilisateur)
@@ -194,6 +194,13 @@ def _render_meal_invitation(ctx: dict) -> tuple[str, str]:
     if count > 1:
         return 'Invitation à table', f'{ctx["actor"]} t’invite à {count} repas.'
     return 'Invitation à table', f'{ctx["actor"]} t’invite {meal_moment(ctx.get("meal_time"), ctx.get("date"))}.'
+
+
+def _render_meal_hosted(ctx: dict) -> tuple[str, str]:
+    """« On reçoit » (HW4) : pas d'acceptation, l'invité peut seulement dire « Je ne viens pas »."""
+    host = ctx.get('actor') or 'Quelqu’un'
+    moment = day_part(ctx.get('meal_time'), ctx.get('date'))
+    return f'Chez {host} · {moment}', f'{host} t’invite {moment}. Tu ne peux pas venir ? Dis-le en 1 tap.'
 
 
 def _render_meal_invitation_accepted(ctx: dict) -> tuple[str, str]:
@@ -563,6 +570,18 @@ _TYPES = (
         legacy_kind='meal_invitation',
     ),
     NotificationType(
+        'meal_hosted',
+        'planning',
+        # HW4 « On reçoit » : l'ami est invité d'office (invitation acceptée), aucun bouton accepter.
+        renderer=_render_meal_hosted,
+        transactional=True,
+        inbox_type='meal_hosted',
+        data_fields=('meal_plan_id', 'meal_plan_date', 'meal_time'),
+        url='meal-plan/{meal_plan_id}',
+        legacy_source='social',
+        legacy_kind='meal_invitation',  # anciennes apps : ouvre le repas (MealPlanDetail)
+    ),
+    NotificationType(
         'meal_invitation_accepted',
         'planning',
         renderer=_render_meal_invitation_accepted,
@@ -675,7 +694,7 @@ LEGACY_PREFERENCE_KEYS: dict[str, tuple[str, ...]] = {
     'post_comment': ('post_comment',),
     'post_comment_mention': ('post_comment_mention',),
     'follow': ('follow_new', 'follow_request', 'follow_accepted'),
-    'meal_invitation': ('meal_invitation', 'meal_invitation_accepted'),
+    'meal_invitation': ('meal_invitation', 'meal_invitation_accepted', 'meal_hosted'),
 }
 
 

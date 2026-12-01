@@ -104,6 +104,13 @@ def diners_payload(comp: Composition, context: dict | None = None) -> dict:
         'household': [entry_payload(e, context) for e in comp.household],
         'household_excluded': [entry_payload(e, context) for e in comp.excluded],
         'guests': comp.guests,
-        'invited_accepted': [user_payload(u, context) for u in comp.invited_accepted],
-        'invited_pending': [user_payload(u, context) for u in comp.invited_pending],
+        'invited_accepted': [_invited_payload(u, context) for u in comp.invited_accepted],
+        'invited_pending': [_invited_payload(u, context) for u in comp.invited_pending],
     }
+
+
+def _invited_payload(user, context: dict | None) -> dict:
+    """UserLight + `first_name` (prénom, sinon pseudo) pour « avec Léa, Tom + 2 » (HW4)."""
+    from recipes.services.dish_guests import first_name_of
+
+    return {**user_payload(user, context), 'first_name': first_name_of(user)}

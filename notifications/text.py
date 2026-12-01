@@ -59,3 +59,15 @@ def meal_moment(meal_time: str | None, d: date | None) -> str:
     label = MEAL_TIMES_FR.get(meal_time or '', 'repas')
     when = fr_date(d)
     return f'au {label} du {when}' if when else f'au {label}'
+
+
+DAY_PARTS_FR = {'breakfast': 'matin', 'lunch': 'midi', 'dinner': 'soir'}
+
+
+def day_part(meal_time: str | None, d: date | None) -> str:
+    """« jeudi soir » / « jeudi midi » / « jeudi » (créneau libre) ; « ce soir » sans date (HW4)."""
+    part = DAY_PARTS_FR.get(meal_time or '', '')
+    if not d:
+        return f'ce {part}' if part else 'bientôt'
+    day = DAYS_FR[d.weekday()]
+    return f'{day} {part}' if part else day

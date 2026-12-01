@@ -13,6 +13,8 @@ API du panier « Cette semaine » (envies non datées). Contrat front : `.claude
     DELETE /basket/{id}/schedule/            → de nouveau sans date
     POST   /basket/carry-over/               {from_week?, to_week?, item_ids?, allow_duplicate?}
     POST   /basket/shopping-list/            {item_ids? | week?, shopping_list_id? | name?}
+    PUT    /basket/{id}/guests/              {user_ids, guest_count?}  « On reçoit » (HW4) : amis invités d'office
+                                              (invitations acceptées) + invités sans compte ; ligne datée seulement
     GET|POST /basket/{id}/sub-recipe-modes/  {modes: {recipe_ingredient_id: "buy" | "make"}, replace?}
     GET    /basket/planned-for-recipe/?recipe_id= | ?dish_key=   ligne prévue (semaine courante + 7 jours)
     POST   /basket/cook-now/                 {recipe_id | basket_item_id}  ligne datée aujourd'hui → mode cuisine
@@ -23,6 +25,10 @@ Cuisiner une envie : `POST /posts/cooked/` avec `basket_item_id` (flux « J'ai c
 Semaine du foyer (HW3) : toutes ces routes lisent et modifient la semaine de « moi + mes liens de foyer
 compte acceptés » (`basket.week_owner_ids`) ; une ligne d'un autre membre s'ouvre par son id (404 sinon),
 porte `added_by` et garde son propriétaire.
+
+Copains (HW4) : `GET /basket/` ajoute `hosted_by_others` (repas d'autres foyers où le lecteur est invité,
+invitation acceptée) : cartes « Chez Guillaume · jeudi soir » en lecture seule, hors lignes, doublons et
+courses. « Je ne viens pas » : `POST /meal-invitations/{id}/decline/`.
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ from .serializers import ShoppingListSerializer, UserLightSerializer
 from .services import basket_service as basket
 from .services.basket_service import AlreadyPlanned, BasketError
 from .services.diners_service import basket_item_composition, context_cache, diners_payload
+from .services.hosting_service import hosted_invitations, hosted_payload, set_line_guests
 
 
 def already_planned_response(exc: AlreadyPlanned, request) -> Response:
@@ -215,6 +222,7 @@ class BasketViewSet(viewsets.ViewSet):
             'counts': counts,
             'diners': self._week_diners(user, week, context),
             'previous_week': None,
+            'hosted_by_others': [hosted_payload(inv, context) for inv in hosted_invitations(user, week)],
         }
         if week == week_now:
             previous = week - timedelta(days=7)
@@ -370,6 +378,27 @@ class BasketViewSet(viewsets.ViewSet):
     def destroy(self, request, pk=None):
         basket.remove_item(basket.get_item(request.user, pk))
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['put'])
+    @_basket_errors
+    def guests(self, request, pk=None):
+        """
+        « On reçoit » (HW4) : `{user_ids: [...], guest_count?}` fixe en un appel les amis invités (liste
+        complète ; invitations acceptées d'office, notifiées `meal_hosted` ; retirés → invitation supprimée)
+        et les invités sans compte. Ligne datée seulement (400 `not_dated`). Réponse : l'envie (`diners`
+        à jour) + `ignored_user_ids` (pas amis, foyer, bloqués).
+        """
+        item = basket.get_item(request.user, pk)
+        data = request.data if isinstance(request.data, dict) else {}
+        result = set_line_guests(
+            request.user,
+            item,
+            user_ids=data.get('user_ids'),
+            guest_count=data['guest_count'] if 'guest_count' in data else ...,
+        )
+        payload = basket_item_payload(basket.get_item(request.user, pk), request)
+        payload['ignored_user_ids'] = result['ignored_user_ids']
+        return Response(payload)
 
     @action(detail=True, methods=['get', 'post'], url_path='sub-recipe-modes')
     @_basket_errors

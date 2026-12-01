@@ -4444,17 +4444,19 @@ class MealInvitationViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def decline(self, request, pk=None):
-        """Refuser une invitation à un repas"""
+        """
+        Refuser une invitation, ou « Je ne viens pas » (HW4) sur une invitation déjà acceptée (les invitations
+        « On reçoit » le sont d'office). Idempotent : déjà refusée → 200, rien ne change. L'hôte n'est pas
+        notifié (exception légère) ; les convives du repas diminuent.
+        """
         invitation = self.get_object()
 
         if invitation.invitee != request.user:
             return Response({'error': 'You can only decline invitations sent to you'}, status=status.HTTP_403_FORBIDDEN)
 
-        if invitation.status != 'pending':
-            return Response({'error': 'Invitation already processed'}, status=status.HTTP_400_BAD_REQUEST)
-
-        invitation.status = 'declined'
-        invitation.save()
+        if invitation.status != 'declined':
+            invitation.status = 'declined'
+            invitation.save(update_fields=['status', 'updated_at'])
 
         serializer = self.get_serializer(invitation)
         return Response(serializer.data)
