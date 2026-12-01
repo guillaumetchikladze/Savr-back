@@ -254,6 +254,41 @@ def test_cooked_on_a_line_planned_another_day_redates_it_to_today_and_undo_resto
     assert not MealPlan.objects.filter(user=user, date=today).exists()
 
 
+def test_menu_cooked_on_a_line_planned_another_day_redates_it_and_undo_restores(api, user, make_recipe):
+    client = api.as_user(user)
+    risotto, salade = make_recipe(user, 'Risotto'), make_recipe(user, 'Salade')
+    today = user_today(user)
+    planned_day = today + timedelta(days=3)
+    item = _post(client, recipe_id=risotto.id, date=planned_day.isoformat()).data
+    planned_meal_id = item['meal_plan']['id']
+
+    resp = client.post(
+        '/api/posts/cooked/',
+        {
+            'basket_item_id': item['id'],
+            'publish': False,
+            'dishes': [{'recipe_id': risotto.id}, {'recipe_id': salade.id}],
+        },
+        format='json',
+    )
+    assert resp.status_code == 201, resp.data
+    line = BasketItem.objects.select_related('meal_plan').get(id=item['id'])
+    assert line.meal_plan.date == today and line.meal_plan.confirmed
+    recipe_ids = set(
+        MealPlanRecipeBatch.objects.filter(meal_plan=line.meal_plan).values_list('recipe_batch__recipe_id', flat=True)
+    )
+    assert recipe_ids == {risotto.id, salade.id}
+    assert not MealPlan.objects.filter(id=planned_meal_id).exists()
+    assert not MealPlan.objects.filter(user=user, date=planned_day, confirmed=True).exists()
+
+    post_id = resp.data['id']
+    undo = client.delete(f'/api/posts/{post_id}/?undo_cooked=true')
+    assert undo.status_code in (200, 204), getattr(undo, 'data', None)
+    line.refresh_from_db()
+    assert line.meal_plan is not None and line.meal_plan.date == planned_day and not line.meal_plan.confirmed
+    assert not MealPlan.objects.filter(user=user, date=today).exists()
+
+
 def test_cooked_on_a_line_planned_today_confirms_its_meal(api, user, make_recipe):
     client = api.as_user(user)
     risotto = make_recipe(user, 'Risotto')

@@ -2,7 +2,6 @@
 plus en créer ni en rendre une privée. La migration 0090 rend publiques les recettes déjà privées."""
 
 import importlib
-
 from decimal import Decimal
 
 import pytest

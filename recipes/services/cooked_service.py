@@ -607,17 +607,7 @@ def log_cooked(
     # Ligne datée un autre jour que celui du cuisiné (HW2) : « J'ai cuisiné » le risotto prévu jeudi, un
     # mardi → la ligne est re-datée au jour du cuisiné (`schedule_item`, dans la transaction) au lieu de
     # confirmer le repas de jeudi. Seulement quand le repas vient de la ligne (pas de `meal_plan_id`).
-    redate_from = None
-    if (
-        basket_item is not None
-        and mid is None
-        and meal_plan is not None
-        and basket_item.meal_plan_id == meal_plan.id
-        and not meal_plan.confirmed
-        and meal_plan.date != local_dt.date()
-        and not Post.objects.filter(meal_plan=meal_plan).exists()
-    ):
-        redate_from = {'date': meal_plan.date.isoformat(), 'meal_time': meal_plan.meal_time}
+    redate_from = _redate_origin(basket_item, meal_plan if mid is None else None, local_dt.date())
 
     extra_photos = Q(meal_plan_id=meal_plan.id) if meal_plan else None
     photos = validate_attachable_photos(user, photo_ids, extra_allowed=extra_photos)
@@ -922,6 +912,11 @@ def _log_menu(
             user, None, meal_plan=meal_plan, cooked_on=local_dt.date(), recipe=first_recipe, label=label
         )
 
+    # Ligne datée un autre jour que le cuisiné : re-datée au jour du cuisiné (comme pour un plat seul).
+    redate_from = _redate_origin(
+        basket_item, basket_item.meal_plan if mid is None and basket_item else None, local_dt.date()
+    )
+
     # ---- Idempotence (le reste : Idempotency-Key) ----
     if meal_plan:
         existing = Post.objects.filter(meal_plan=meal_plan).order_by('-is_published', 'id').first()
@@ -939,7 +934,10 @@ def _log_menu(
             recipes.append((recipe, plan.changes))
             if job:
                 recipe_jobs.append({'recipe_id': recipe.id, **job})
-        if meal_plan:
+        if redate_from is not None:
+            meal_plan = _redate_basket_item(user, basket_item, local_dt.date(), meal_time)
+            meal_plan_created = False
+        elif meal_plan:
             meal_plan_created = False
         else:
             meal_plan, meal_plan_created = _resolve_or_create_meal_plan(
@@ -977,6 +975,8 @@ def _log_menu(
             from recipes.services.basket_service import mark_item_cooked
 
             undo['basket_item'] = mark_item_cooked(basket_item, meal_plan, meal_plan_created=meal_plan_created)
+            if redate_from is not None:
+                undo['basket_item']['redated_from'] = redate_from  # Annuler la remet sur son jour prévu
             inspired_by = basket_item.inspired_by_post if basket_item.inspired_by_post_id else None
 
         post = Post.objects.create(
@@ -1090,6 +1090,24 @@ def undo_cooked(post: Post) -> None:
         meal_plan.save(update_fields=['confirmed', 'meal_type', 'custom_label', 'updated_at'])
         _delete_created_recipes(user, undo)
         _restore_redated_item(user, undo.get('basket_item'))
+
+
+def _redate_origin(basket_item, line_meal_plan, cooked_on) -> dict | None:
+    """
+    Règle HW2 partagée (plat seul et menu) : `line_meal_plan` = repas de la ligne quand c'est elle qui
+    désigne le repas (pas de `meal_plan_id` explicite). S'il est daté un autre jour que le cuisiné, non
+    confirmé et sans post, renvoie son état d'origine `{date, meal_time}` (la ligne sera re-datée) ; sinon None.
+    """
+    if (
+        basket_item is not None
+        and line_meal_plan is not None
+        and basket_item.meal_plan_id == line_meal_plan.id
+        and not line_meal_plan.confirmed
+        and line_meal_plan.date != cooked_on
+        and not Post.objects.filter(meal_plan=line_meal_plan).exists()
+    ):
+        return {'date': line_meal_plan.date.isoformat(), 'meal_time': line_meal_plan.meal_time}
+    return None
 
 
 def _redate_basket_item(user, basket_item, cooked_on, meal_time: str) -> MealPlan:
