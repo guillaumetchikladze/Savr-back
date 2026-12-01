@@ -102,12 +102,18 @@ def find_imported_recipe(user, url: str) -> Recipe | None:
 
     canonical = canonicalize_import_url(url)
     candidates = {canonical, url, canonical.rstrip('/'), canonical + '/'}
-    return (
+    candidates_qs = (
         Recipe.objects.filter(Q(is_public=True) | Q(created_by=user))
         .filter(import_source_url__in=list(candidates))
+        .select_related('created_by')
         .order_by('-created_at')
-        .first()
     )
+    for recipe in candidates_qs:
+        # pub1 : le brouillon de collage d'un autre (jamais posté) n'est pas réutilisable.
+        if recipe.created_by_id != user.id and is_unposted_link_recipe(recipe.created_by, recipe):
+            continue
+        return recipe
+    return None
 
 
 def find_own_recipe_named(user, title: str) -> Recipe | None:
@@ -125,14 +131,14 @@ def _storable_source_url(url: str) -> str | None:
     return canonical if len(canonical) <= max_length else None
 
 
-def create_cooked_recipe(user, *, title: str, plan: CookedRecipePlan, is_public: bool = True) -> Recipe:
-    """Recette posée tout de suite (dans la transaction de `log_cooked`, ou au collage : privée)."""
+def create_cooked_recipe(user, *, title: str, plan: CookedRecipePlan) -> Recipe:
+    """Recette posée tout de suite (dans la transaction de `log_cooked`, ou au collage). Toujours publique."""
     recipe = Recipe.objects.create(
         title=(title or WRITTEN_RECIPE_DEFAULT_TITLE)[:RECIPE_TITLE_MAX_LENGTH],
         prep_time=0,
         cook_time=0,
         created_by=user,
-        is_public=is_public,  # comme toute recette créée dans l'app (amis qui voient le post)
+        is_public=True,  # pub1 : toutes les recettes sont publiques
         source_type='imported' if plan.import_url else 'user_created',
         import_source_url=_storable_source_url(plan.import_url) if plan.import_url else None,
     )
@@ -247,12 +253,15 @@ def _created_by_link(recipe_id):
 
 
 def is_unposted_link_recipe(user, recipe: Recipe | None) -> bool:
-    """Recette posée au collage, jamais postée (ou dépostée par Annuler) : privée, à soi."""
+    """Recette posée au collage, jamais postée (ou dépostée par Annuler) : brouillon à soi, dans aucun repas.
+    (pub1 : plus de recette privée, le brouillon se reconnaît à sa marque « du collage » + aucun repas.)"""
+    from recipes.models import RecipeBatch
+
     return bool(
         recipe is not None
         and recipe.created_by_id == getattr(user, 'id', None)
-        and not recipe.is_public
         and _created_by_link(recipe.id).exists()
+        and not RecipeBatch.objects.filter(recipe_id=recipe.id).exists()
     )
 
 
@@ -301,11 +310,10 @@ def start_link_import(user, raw_url, *, keep: bool = False) -> tuple[dict, bool]
     - sinon « Recette de <domaine> » qui garde le lien ; au-delà du plafond : gardée telle quelle,
       `status = skipped`, `code = ai_quota_exceeded`.
 
-    Collage dans « J'ai cuisiné » : brouillon privé jusqu'au post (publié par `log_cooked`, supprimé
-    par ✕ / Annuler), pour qu'un collage abandonné une fois importé n'arrive pas dans la recherche.
-    `keep` (« Garder la recette » du partage, prv1) : publique tout de suite comme toute recette de
-    l'app, sans marque « du collage », donc jamais supprimée par ✕ / Annuler ; un brouillon de
-    collage du même lien déjà là est gardé (publié) de même.
+    Collage dans « J'ai cuisiné » : brouillon (marque « du collage ») jusqu'au post, supprimé par
+    ✕ / Annuler tant qu'il n'est dans aucun repas (pub1 : publique comme toute recette).
+    `keep` (« Garder la recette » du partage, prv1) : sans marque « du collage », donc jamais
+    supprimée par ✕ / Annuler ; un brouillon de collage du même lien déjà là est gardé de même.
     """
     url = clean_import_url(raw_url)
     if not url:
@@ -316,7 +324,7 @@ def start_link_import(user, raw_url, *, keep: bool = False) -> tuple[dict, bool]
     existing = find_imported_recipe(user, url)
     if existing is not None:
         if keep and is_unposted_link_recipe(user, existing):
-            publish_link_recipe(existing)
+            _keep_link_recipe(existing)
         job = running_link_job(user, existing)
         if job is None and existing.created_by_id == user.id and not _has_content(existing):
             with transaction.atomic():
@@ -325,7 +333,7 @@ def start_link_import(user, raw_url, *, keep: bool = False) -> tuple[dict, bool]
 
     marker = {'kept_by_link': True} if keep else {'created_by_link': True}
     with transaction.atomic():
-        recipe = create_cooked_recipe(user, title=default_link_title(host), plan=plan, is_public=keep)
+        recipe = create_cooked_recipe(user, title=default_link_title(host), plan=plan)
         job = enqueue_cooked_recipe_job(
             user, recipe, plan=plan, keep_title=False, job_type=JOB_LINK, extra_payload=marker
         )
@@ -344,10 +352,10 @@ def start_link_import(user, raw_url, *, keep: bool = False) -> tuple[dict, bool]
 
 def discard_link_recipe(user, recipe_id) -> bool:
     """✕ / autre lien / autre recette : la recette du collage part si elle n'a jamais été postée
-    (privée, à soi, dans aucun repas). Son import en cours s'arrête avec elle."""
+    (brouillon à soi, dans aucun repas). Son import en cours s'arrête avec elle."""
     from recipes.models import RecipeBatch
 
-    recipe = Recipe.objects.filter(id=recipe_id, created_by=user, is_public=False).first()
+    recipe = Recipe.objects.filter(id=recipe_id, created_by=user).first()
     if recipe is None or not is_unposted_link_recipe(user, recipe):
         return False
     if RecipeBatch.objects.filter(recipe_id=recipe.id).exists():
@@ -356,7 +364,10 @@ def discard_link_recipe(user, recipe_id) -> bool:
     return True
 
 
-def publish_link_recipe(recipe: Recipe) -> None:
-    """Posté (`log_cooked`) : la recette du collage devient visible comme toute recette de l'app."""
-    Recipe.objects.filter(id=recipe.id).update(is_public=True)
-    recipe.is_public = True
+def _keep_link_recipe(recipe: Recipe) -> None:
+    """« Garder la recette » sur un brouillon de collage : il perd sa marque « du collage » (plus supprimable)."""
+    for req in _created_by_link(recipe.id):
+        payload = {k: v for k, v in (req.payload or {}).items() if k != 'created_by_link'}
+        payload['kept_by_link'] = True
+        req.payload = payload
+        req.save(update_fields=['payload'])

@@ -409,7 +409,7 @@ class RecipeDetailSerializer(RecipeEquipmentFieldsMixin, serializers.ModelSerial
             'adapted_for_equipment',
             'my_adaptation',
         ]
-        read_only_fields = ['created_by', 'created_at', 'updated_at', 'image_url']
+        read_only_fields = ['created_by', 'created_at', 'updated_at', 'image_url', 'is_public']
 
     def get_required_equipment(self, obj):
         from .services.equipment_service import required_payload
@@ -525,7 +525,7 @@ class RecipeSerializer(serializers.ModelSerializer):
             'is_favorited',
             'is_author',
         ]
-        read_only_fields = ['created_by', 'created_at', 'updated_at', 'image_url']
+        read_only_fields = ['created_by', 'created_at', 'updated_at', 'image_url', 'is_public']
 
     def get_share_url(self, obj):
         return recipe_share_url(obj.id) if obj.id else None
@@ -601,7 +601,7 @@ class RecipeCreateSerializer(serializers.ModelSerializer):
             'steps',
             'ingredients',
         ]
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'is_public']
 
     def validate(self, attrs):
         if attrs.get('prep_time') is None:
@@ -610,8 +610,7 @@ class RecipeCreateSerializer(serializers.ModelSerializer):
             attrs['cook_time'] = 0
         if attrs.get('servings') is None:
             attrs['servings'] = 4
-        # Toutes les recettes sont publiques pour le moment
-        attrs['is_public'] = True
+        attrs['is_public'] = True  # pub1 : toutes les recettes sont publiques
         return attrs
 
     def create(self, validated_data):

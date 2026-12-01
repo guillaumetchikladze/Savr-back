@@ -1,5 +1,7 @@
-"""prv1 : toutes les recettes sont publiques par défaut, quel que soit le chemin de création ; le client ne peut
-plus en créer une privée. Les recettes déjà privées le restent (pas de migration) tant qu'on ne les modifie pas."""
+"""prv1 / pub1 : toutes les recettes sont publiques, quel que soit le chemin de création ; le client ne peut
+plus en créer ni en rendre une privée. La migration 0090 rend publiques les recettes déjà privées."""
+
+import importlib
 
 from decimal import Decimal
 
@@ -54,8 +56,39 @@ def test_import_and_ai_paths_create_public_recipes(user, source_type):
     assert recipe.is_public is True and recipe.created_by == user
 
 
-def test_existing_private_recipe_stays_private_and_visible_to_its_owner_only(api, user, make_user, make_recipe):
-    recipe = make_recipe(user, 'Mon secret', is_public=False)
+def test_patch_cannot_make_a_recipe_private(api, user, make_recipe):
+    recipe = make_recipe(user, 'Quiche')
 
-    assert api.as_user(user).get(f'/api/recipes/{recipe.id}/').data['is_public'] is False
-    assert api.as_user(make_user()).get(f'/api/recipes/{recipe.id}/').status_code == 404
+    resp = api.as_user(user).patch(f'/api/recipes/{recipe.id}/', {'is_public': False}, format='json')
+
+    assert resp.status_code == 200, resp.data
+    assert resp.data['is_public'] is True
+    assert Recipe.objects.get(id=recipe.id).is_public is True
+
+
+def test_migration_makes_existing_private_recipes_public(apps_registry_recipe, user, make_recipe):
+    private = make_recipe(user, 'Mon ancien secret', is_public=False)
+
+    migration = importlib.import_module('recipes.migrations.0090_all_recipes_public')
+    migration.make_all_public(apps_registry_recipe, None)
+
+    assert Recipe.objects.get(id=private.id).is_public is True
+
+
+def test_friend_can_open_a_formerly_private_recipe_after_migration(
+    apps_registry_recipe, api, user, make_user, make_recipe
+):
+    private = make_recipe(user, 'Ancien secret', is_public=False)
+    other = make_user()
+    assert api.as_user(other).get(f'/api/recipes/{private.id}/').status_code == 404
+
+    importlib.import_module('recipes.migrations.0090_all_recipes_public').make_all_public(apps_registry_recipe, None)
+
+    assert api.as_user(other).get(f'/api/recipes/{private.id}/').status_code == 200
+
+
+@pytest.fixture
+def apps_registry_recipe():
+    from django.apps import apps
+
+    return apps

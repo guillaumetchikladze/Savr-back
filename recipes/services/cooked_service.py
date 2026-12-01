@@ -624,8 +624,6 @@ def log_cooked(
     recipe_job = link_job
     created_recipe = None
     with transaction.atomic():
-        if link_recipe is not None:
-            cooked_recipe.publish_link_recipe(link_recipe)
         if new_recipe is not None:
             title, plan, named = new_recipe
             recipe = created_recipe = cooked_recipe.create_cooked_recipe(user, title=title, plan=plan)
@@ -809,7 +807,6 @@ def _materialize_dish(user, plan: _DishPlan, undo: dict) -> tuple[Recipe, dict |
 
     job = plan.job
     if plan.link_recipe is not None:
-        cooked_recipe.publish_link_recipe(plan.link_recipe)
         undo.setdefault('link_recipe_ids', []).append(plan.link_recipe.id)
     if plan.new_recipe is not None:
         title, recipe_plan, named = plan.new_recipe

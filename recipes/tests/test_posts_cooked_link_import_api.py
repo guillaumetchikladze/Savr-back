@@ -1,4 +1,4 @@
-"""ckd2 lot 2 bis : import du lien dès le collage (`POST /recipes/import-link/`), recette privée jusqu'au
+"""ckd2 lot 2 bis : import du lien dès le collage (`POST /recipes/import-link/`), recette-brouillon (publique, pub1) jusqu'au
 post, ✕ / Annuler, « Garder la recette » (`keep`, prv1 : publique, protégée), et abonnés premium sans plafond de
 mise en forme IA (scraper et LLM mockés)."""
 
@@ -80,9 +80,9 @@ def cooked(api, celery_delay, django_capture_on_commit_callbacks):
 
 
 # ---------------------------------------------------------------------------
-# Collage : recette privée « Recette de <domaine> », import lancé sans droit `ai`
+# Collage : recette brouillon « Recette de <domaine> », import lancé sans droit `ai`
 # ---------------------------------------------------------------------------
-def test_paste_creates_a_private_default_recipe_and_starts_the_import(paste, user, settings, celery_delay):
+def test_paste_creates_a_public_default_recipe_and_starts_the_import(paste, user, settings, celery_delay):
     settings.AI_PAYWALL_ENABLED = True  # gratuit : pas de 403
 
     resp = paste(user)
@@ -90,7 +90,7 @@ def test_paste_creates_a_private_default_recipe_and_starts_the_import(paste, use
     assert resp.status_code == 201, resp.data
     data = resp.data
     recipe = Recipe.objects.get(id=data['recipe_id'])
-    assert recipe.title == 'Recette de marmiton.org' and not recipe.is_public and recipe.created_by == user
+    assert recipe.title == 'Recette de marmiton.org' and recipe.is_public and recipe.created_by == user
     assert recipe.import_source_url == LINK and recipe.source_type == 'imported'
     assert data['status'] == 'pending' and data['host'] == 'marmiton.org' and not data['already_imported']
     assert data['recipe'] == {'id': recipe.id, 'title': 'Recette de marmiton.org', 'image_url': recipe.image_url}
@@ -100,12 +100,12 @@ def test_paste_creates_a_private_default_recipe_and_starts_the_import(paste, use
     assert _recipe_tasks(celery_delay) == [(IMPORT_TASK, (data['request_id'],), {})]
 
 
-def test_unposted_recipe_is_invisible_to_others(paste, api, user, make_user):
+def test_unposted_recipe_is_visible_to_others_but_each_paste_has_its_own(paste, api, user, make_user):
     recipe_id = paste(user).data['recipe_id']
     stranger = api.as_user(make_user())
 
-    assert stranger.get(f'/api/recipes/{recipe_id}/').status_code == 404
-    # Un autre qui colle le même lien n'hérite pas de la recette privée : il a la sienne.
+    assert stranger.get(f'/api/recipes/{recipe_id}/').status_code == 200  # pub1 : toutes publiques
+    # Un autre qui colle le même lien n'hérite pas du brouillon : il a le sien.
     other = paste(make_user())
     assert other.status_code == 201 and other.data['recipe_id'] != recipe_id
 
@@ -118,7 +118,7 @@ def test_import_end_is_seen_by_polling_with_the_imported_title(paste, api, user)
     status = api.as_user(user).get(f'/api/recipes/formalize/status/{data["request_id"]}/').json()
     assert status['status'] == 'success' and status['recipe_id'] == data['recipe_id']
     assert status['recipe']['title'] == 'Pâtes au canard'
-    assert not Recipe.objects.get(id=data['recipe_id']).is_public  # toujours pas postée
+    assert Recipe.objects.get(id=data['recipe_id']).is_public
 
 
 def test_paste_again_reuses_the_recipe_and_its_running_import(paste, user, celery_delay):
@@ -220,9 +220,10 @@ def test_kept_recipe_pasted_then_posted_and_undone_is_never_deleted(api, paste, 
     assert Recipe.objects.filter(id=kept, is_public=True).exists()
 
 
-def test_keep_publishes_a_pasted_draft_of_the_same_link(api, paste, user):
+def test_keep_protects_a_pasted_draft_of_the_same_link(api, paste, user):
     draft = paste(user).data['recipe_id']
-    assert not Recipe.objects.get(id=draft).is_public
+    assert api.as_user(user).delete(f'{IMPORT_LINK_URL}{draft}/').status_code == 204  # brouillon : ✕ le supprime
+    draft = paste(user).data['recipe_id']
 
     resp = _keep(api, user)
 
@@ -249,13 +250,13 @@ def test_kept_over_the_cap_is_public_empty_hidden_from_search_and_kept(api, user
     assert recipe.id not in [r['id'] for r in rows]
 
 
-def test_sheet_paste_stays_a_private_draft_even_once_imported(paste, api, user, make_user):
+def test_sheet_paste_is_public_once_imported(paste, api, user, make_user):
     data = paste(user).data
     _run_import(data['request_id'])
 
     recipe = Recipe.objects.get(id=data['recipe_id'])
-    assert not recipe.is_public and recipe.steps.exists()  # importée mais jamais postée : privée
-    assert api.as_user(make_user()).get(f'/api/recipes/{recipe.id}/').status_code == 404
+    assert recipe.is_public and recipe.steps.exists()
+    assert api.as_user(make_user()).get(f'/api/recipes/{recipe.id}/').status_code == 200
 
 
 # ---------------------------------------------------------------------------
