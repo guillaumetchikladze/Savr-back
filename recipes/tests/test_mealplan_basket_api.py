@@ -40,7 +40,7 @@ def test_undated_items_then_scheduled_without_slot_conflict(api, user, make_reci
 
     a = _add(client, recipe_id=risotto.id, servings=4)
     b = _add(client, label='Quiche')
-    c = _add(client, recipe_id=risotto.id)  # doublon permis : plusieurs envies par semaine
+    c = _add(client, recipe_id=risotto.id, allow_duplicate=True)  # doublon permis si forcé (HW2)
 
     week_data = client.get(BASKET_URL).data
     assert week_data['week_start'] == week.isoformat() and week_data['is_current_week']

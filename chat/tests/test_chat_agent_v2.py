@@ -21,8 +21,6 @@ pytestmark = pytest.mark.django_db
 V1_TOOL_NAMES = {
     'search_recipes',
     'get_meal_plans',
-    'create_meal_plan_slot',
-    'add_recipe_to_meal_plan',
     'generate_recipe_from_idea',
     'import_recipe_from_url',
     'propose_meal_deletion',

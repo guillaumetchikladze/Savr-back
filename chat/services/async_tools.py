@@ -250,8 +250,10 @@ async def plan_week(
     meal_time: str | None = None,
     servings: int | None = None,
     allow_conflicts: bool = False,
+    allow_duplicates: bool = False,
 ) -> PlanWeekResult:
     """Ajoute des plats au panier « Cette semaine » (sans date par défaut ; exécution immédiate, annulable).
+    Un plat déjà dans la semaine n'est pas ajouté une 2e fois (skipped already_planned + son basket_item_id).
 
     Args:
         recipe_ids: recettes existantes (ids issus de search_recipes ou d'une génération terminée).
@@ -261,6 +263,7 @@ async def plan_week(
         meal_time: avec date : breakfast, lunch ou dinner (défaut dinner).
         servings: portions voulues (défaut : convives du foyer).
         allow_conflicts: true seulement si l'utilisateur insiste pour un plat en conflit avec ses préférences.
+        allow_duplicates: true seulement si l'utilisateur veut explicitement le même plat une 2e fois.
     """
     user = ctx.context.user
     return await _run_sync(
@@ -273,6 +276,7 @@ async def plan_week(
         meal_time=meal_time,
         servings=servings,
         allow_conflicts=allow_conflicts,
+        allow_duplicates=allow_duplicates,
     )
 
 

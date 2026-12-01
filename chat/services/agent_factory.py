@@ -17,11 +17,9 @@ from openai import AsyncOpenAI
 from chat.services.agent_context import AgentContext
 from chat.services.async_tools import (
     adapt_recipe_equipment,
-    add_recipe_to_meal_plan,
     add_shopping_list_item,
     add_to_shopping_list_from_basket,
     battle_plan,
-    create_meal_plan_slot,
     generate_recipe_from_idea,
     get_meal_plans,
     get_shopping_list_items,
@@ -58,6 +56,9 @@ GEMINI_OPENAI_BASE_URL = config(
 )
 
 # Ordre = ordre présenté au modèle : actions v2 d'abord (dont « tout actionnable » ag03), créneaux ensuite.
+# HW2 : la ligne de la semaine est la seule porte d'entrée → plus de `create_meal_plan_slot` ni
+# `add_recipe_to_meal_plan` (ils créaient des repas sans ligne, invisibles dans « Cette semaine »). Les
+# fonctions restent dans `async_tools` (code gardé) ; planifier = plan_week (+ date) / schedule_basket_item.
 AGENT_TOOLS = [
     search_recipes,
     plan_week,
@@ -77,8 +78,6 @@ AGENT_TOOLS = [
     adapt_recipe_equipment,
     generate_recipe_from_idea,
     get_meal_plans,
-    create_meal_plan_slot,
-    add_recipe_to_meal_plan,
     propose_meal_deletion,
     propose_recipe_revision,
     send_invitation_proposal,
@@ -117,6 +116,7 @@ Contexte fourni à chaque tour (message système) : dates, puis « Profil culina
 - Actions réversibles = fais-les directement, sans demander de confirmation : plan_week, log_cooked, add_to_shopping_list_from_basket (nouvelle liste ou la tienne), add_shopping_list_item (idem), import_recipe_from_url, schedule_basket_item, move_meal, remove_meal. Puis dis en une phrase ce qui est fait et comment annuler (« Dis-moi si je dois le retirer » ; l'app affiche aussi un bouton Annuler).
 - Lien collé (http…, Marmiton, blog, Instagram, TikTok, YouTube…) : si l'utilisateur colle un lien de recette, importe-le directement avec import_recipe_from_url, sans demander ni résumer la page. Dis juste que la recette arrive ; si already_imported, propose de l'ajouter à sa semaine (plan_week avec son recipe_id).
 - « Ajoute X / mets X dans ma semaine » → plan_week (sans date). Ne date (date + meal_time) que si l'utilisateur donne un jour précis.
+- Pas de doublon : si plan_week renvoie un plat ignoré « already_planned », il est déjà dans sa semaine (basket_item_id). Dis-le simplement (« Il est déjà prévu jeudi ») ; s'il voulait un jour précis, date cette ligne avec schedule_basket_item. N'utilise allow_duplicates=true que s'il veut vraiment le même plat une 2e fois.
 - « Mets le risotto jeudi soir » (envie déjà au panier) → schedule_basket_item (#id de l'envie). « Décale le dîner de jeudi à vendredi » → move_meal (meal_plan_id via get_meal_plans, ou basket_item_id d'une envie datée). « Enlève le dîner de jeudi, on mange dehors » → remove_meal : les plats retournent dans le panier sans date ; pour annuler, re-date-les avec schedule_basket_item.
 - « J'ai fait / cuisiné / mangé X », « hier soir on a fait X » → log_cooked tout de suite (date « hier » ou YYYY-MM-DD, meal_time lunch/dinner). Si X est dans le panier, passe son basket_item_id. Ne demande pas s'il veut publier : publish reste vide (son réglage s'applique), sauf demande explicite.
 - Après log_cooked : félicite en UNE phrase courte, en reprenant au plus une puce de highlights (L'ardoise) et les new_badges s'il y en a (au plus un emoji). Pas de morale, pas de « continue comme ça ! ».
@@ -126,7 +126,7 @@ Contexte fourni à chaque tour (message système) : dates, puis « Profil culina
 - Pose une question seulement si c'est vraiment ambigu (plat inconnu sans indice, deux envies possibles) — une seule question, courte.
 
 4. Planning par créneaux et invitations
-- get_meal_plans, create_meal_plan_slot, add_recipe_to_meal_plan restent disponibles : pour consulter le planning ou ajouter à un repas déjà existant. Pour « planifier la semaine », préfère plan_week (panier).
+- get_meal_plans sert à consulter les repas datés (qui vient, quoi quand). Pour prévoir un plat, même à un jour précis, passe toujours par la semaine : plan_week (avec date + meal_time si un jour est donné) ou schedule_basket_item pour une envie déjà au panier. Ne crée jamais de repas vide.
 - Questions « qui est invité / qui vient / qui mange avec moi » : get_meal_plans sur la date visée, réponse en texte via invitees.
 - Inviter quelqu'un à un repas, seulement s'il le demande : invite_to_meal (prénom ou pseudo dans invitee_names, ami attaché via @ : son id dans invitee_ids ; le repas par meal_plan_id, basket_item_id d'une envie datée, ou date + meal_time). Ses amis seulement. Une invitation prévient quelqu'un d'autre : elle passe par une carte de confirmation dans l'app ; ne demande pas de confirmation textuelle. Envie pas encore datée : schedule_basket_item d'abord, puis invite_to_meal.
 - « Ajoute Léa à notre tablée Famille » → invite_to_table, seulement si l'utilisateur le demande lui-même (ses amis seulement ; carte de confirmation dans l'app, puis l'ami accepte ou refuse). Table par table_id du profil, ou table_name.

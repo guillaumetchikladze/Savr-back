@@ -37,6 +37,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from recipes.models import (
+    BasketItem,
     CookingProgress,
     MealPlan,
     MealPlanRecipeBatch,
@@ -586,6 +587,21 @@ def log_cooked(
     if not meal_time:
         meal_time = infer_meal_time_from_hour(local_dt.hour)
 
+    # Ligne datée un autre jour que celui du cuisiné (HW2) : « J'ai cuisiné » le risotto prévu jeudi, un
+    # mardi → la ligne est re-datée au jour du cuisiné (`schedule_item`, dans la transaction) au lieu de
+    # confirmer le repas de jeudi. Seulement quand le repas vient de la ligne (pas de `meal_plan_id`).
+    redate_from = None
+    if (
+        basket_item is not None
+        and mid is None
+        and meal_plan is not None
+        and basket_item.meal_plan_id == meal_plan.id
+        and not meal_plan.confirmed
+        and meal_plan.date != local_dt.date()
+        and not Post.objects.filter(meal_plan=meal_plan).exists()
+    ):
+        redate_from = {'date': meal_plan.date.isoformat(), 'meal_time': meal_plan.meal_time}
+
     extra_photos = Q(meal_plan_id=meal_plan.id) if meal_plan else None
     photos = validate_attachable_photos(user, photo_ids, extra_allowed=extra_photos)
 
@@ -606,7 +622,7 @@ def log_cooked(
         )
 
     # ---- Idempotence ----
-    if meal_plan:
+    if meal_plan and redate_from is None:
         existing = Post.objects.filter(meal_plan=meal_plan).order_by('-is_published', 'id').first()
         if existing:
             _link_basket_item_to_existing(basket_item, existing)
@@ -632,7 +648,10 @@ def log_cooked(
                 recipe_job = cooked_recipe.enqueue_recipe_completion(user, recipe)  # nom seul (lot 2 ter)
         elif reused_named_recipe:
             recipe_job = cooked_recipe.enqueue_recipe_completion(user, recipe)  # sa recette restée vide
-        if meal_plan:
+        if redate_from is not None:
+            meal_plan = _redate_basket_item(user, basket_item, local_dt.date(), meal_time)
+            meal_plan_created = False
+        elif meal_plan:
             meal_plan_created = False
         else:
             meal_plan, meal_plan_created = _resolve_or_create_meal_plan(
@@ -690,6 +709,8 @@ def log_cooked(
             from recipes.services.basket_service import mark_item_cooked
 
             undo['basket_item'] = mark_item_cooked(basket_item, meal_plan, meal_plan_created=meal_plan_created)
+            if redate_from is not None:
+                undo['basket_item']['redated_from'] = redate_from  # Annuler la remet sur son jour prévu
             inspired_by = basket_item.inspired_by_post if basket_item.inspired_by_post_id else None
 
         cover = next((b for b in batches if recipe and b.recipe_id == recipe.id), batches[0] if batches else None)
@@ -1047,6 +1068,40 @@ def undo_cooked(post: Post) -> None:
         meal_plan.custom_label = undo.get('custom_label', meal_plan.custom_label) or ''
         meal_plan.save(update_fields=['confirmed', 'meal_type', 'custom_label', 'updated_at'])
         _delete_created_recipes(user, undo)
+        _restore_redated_item(user, undo.get('basket_item'))
+
+
+def _redate_basket_item(user, basket_item, cooked_on, meal_time: str) -> MealPlan:
+    """
+    Re-date la ligne au jour du cuisiné (HW2) et renvoie son nouveau repas. Créneau du log s'il est vide ce
+    jour-là, sinon « other » (repas à elle, jamais mélangé au dîner déjà prévu : comme « Cuisiner maintenant »).
+    """
+    from recipes.services.basket_service import BasketError, schedule_item
+
+    slot = meal_time if meal_time in _STANDARD_SLOTS else 'other'
+    if slot != 'other' and MealPlan.objects.filter(user=user, date=cooked_on, slot_key=slot).exists():
+        slot = 'other'
+    try:
+        schedule_item(user, basket_item, date=cooked_on.isoformat(), meal_time=slot)
+    except BasketError as exc:
+        raise CookedError(exc.message, exc.status_code, exc.code) from exc
+    return basket_item.meal_plan
+
+
+def _restore_redated_item(user, state: dict | None) -> None:
+    """Annuler un « J'ai cuisiné » qui avait re-daté la ligne : elle retourne sur son jour prévu."""
+    previous = (state or {}).get('redated_from')
+    if not previous or not state.get('id'):
+        return
+    from recipes.services.basket_service import BasketError, schedule_item
+
+    item = BasketItem.objects.filter(id=state['id'], user=user).select_related('meal_plan').first()
+    if item is None or (item.meal_plan_id and item.meal_plan.confirmed):
+        return
+    try:
+        schedule_item(user, item, date=previous['date'], meal_time=previous.get('meal_time') or 'dinner')
+    except BasketError:
+        pass  # la ligne reste datée au jour du cuisiné, non cuisinée
 
 
 def _delete_created_recipes(user, undo: dict) -> None:

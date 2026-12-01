@@ -177,12 +177,15 @@ def plan_week_for_user(
     meal_time: str | None = None,
     servings: int | None = None,
     allow_conflicts: bool = False,
+    allow_duplicates: bool = False,
 ) -> PlanWeekResult:
     """
     Ajoute des plats au panier de la semaine. Sans `date` : envies non datées (« Cette semaine »).
     Avec `date` (+ `meal_time`, défaut dîner) : chaque envie est aussi datée (vrai repas planifié).
     Les plats en conflit avec les allergies / régime / goûts de l'utilisateur, ou avec les allergies
     d'un membre du foyer, sont ignorés (`skipped`) sauf `allow_conflicts` (demande explicite).
+    Un plat déjà dans la semaine (ligne ouverte, même fenêtre que POST /basket/, HW2) n'est pas recréé :
+    `skipped` reason `already_planned` + `basket_item_id` de la ligne existante, sauf `allow_duplicates`.
     """
     try:
         rids = _dedupe(int(r) for r in (recipe_ids or []))
@@ -216,6 +219,22 @@ def plan_week_for_user(
             detail = ' ; '.join(d for _, d in conflicts)
             result.skipped.append(SkippedDish(recipe_id=recipe_id, label=title, reason=reason, detail=detail))
             continue
+        existing = (
+            None
+            if allow_duplicates
+            else basket.duplicate_line(user, recipe_id=recipe_id, label=text, week=week_start, today=today)
+        )
+        if existing is not None:
+            result.skipped.append(
+                SkippedDish(
+                    recipe_id=recipe_id,
+                    label=title,
+                    reason='already_planned',
+                    detail=_already_planned_detail(existing),
+                    basket_item_id=existing.id,
+                )
+            )
+            continue
         try:
             with transaction.atomic():  # envie + datation : tout ou rien
                 item = basket.add_item(
@@ -247,6 +266,17 @@ def plan_week_for_user(
 
     result.message = _plan_week_message(result, dated=bool(target_date))
     return result
+
+
+_WEEKDAYS_FR = ('lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche')
+
+
+def _already_planned_detail(item) -> str:
+    if item.meal_plan_id:
+        return (
+            f'déjà prévu {_WEEKDAYS_FR[item.meal_plan.date.weekday()]} {item.meal_plan.date.isoformat()} (#{item.id})'
+        )
+    return f'déjà dans la semaine (#{item.id})'
 
 
 def _plan_week_message(result: PlanWeekResult, *, dated: bool) -> str:

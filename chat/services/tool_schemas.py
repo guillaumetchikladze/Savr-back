@@ -164,8 +164,11 @@ class BasketAddition(BaseModel):
 class SkippedDish(BaseModel):
     recipe_id: int | None = None
     label: str = ''
-    reason: str = Field(description='allergy, diet, dislike, recipe_not_found, invalid')
+    reason: str = Field(description='allergy, diet, dislike, recipe_not_found, already_planned, invalid')
     detail: str = ''
+    basket_item_id: int | None = Field(
+        default=None, description='already_planned : #id de la ligne déjà dans la semaine (à dater / réutiliser)'
+    )
 
 
 class PlanWeekResult(BaseModel):

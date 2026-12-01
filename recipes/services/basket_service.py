@@ -74,6 +74,17 @@ class BasketError(Exception):
         self.code = code
 
 
+class AlreadyPlanned(BasketError):
+    """
+    Le plat a déjà une ligne ouverte dans ta semaine (HW2) : 409 `already_planned` + `planned` (la ligne
+    existante, `planned_payload`). Le back prévient sans bloquer : `allow_duplicate: true` force l'ajout.
+    """
+
+    def __init__(self, item: BasketItem):
+        super().__init__('This dish is already in your week', 409, 'already_planned')
+        self.item = item
+
+
 # ---------------------------------------------------------------------------
 # Semaines (lundi, fuseau de l'utilisateur)
 # ---------------------------------------------------------------------------
@@ -612,6 +623,18 @@ def _planned_rank(item: BasketItem, today: date_type) -> tuple:
     return (2, -meal_plan.date.toordinal(), item.position, item.id)
 
 
+def _matching_lines(qs: QuerySet[BasketItem], *, recipe_id=None, dish_key=None) -> list[BasketItem]:
+    from .dish_service import dish_key as make_dish_key
+
+    if recipe_id is not None:
+        return list(qs.filter(recipe_id=recipe_id))
+    if dish_key:
+        if dish_key.startswith('r-') and dish_key[2:].isdigit():
+            return list(qs.filter(recipe_id=int(dish_key[2:])))
+        return [i for i in qs.filter(recipe__isnull=True) if make_dish_key(None, i.label) == dish_key]
+    return []
+
+
 def planned_line(
     user: AbstractBaseUser, *, recipe_id: int | None = None, dish_key: str | None = None, today=None
 ) -> BasketItem | None:
@@ -620,22 +643,61 @@ def planned_line(
     courante, ou datée entre aujourd'hui et aujourd'hui + 7 jours. Préfère la ligne datée la plus proche
     (aujourd'hui compris), puis une ligne non datée, puis une ligne datée plus tôt dans la semaine.
     """
-    from .dish_service import dish_key as make_dish_key
-
     today = today or user_today(user)
-    qs = _open_lines_window(user, today)
-    if recipe_id is not None:
-        candidates = list(qs.filter(recipe_id=recipe_id))
-    elif dish_key:
-        if dish_key.startswith('r-') and dish_key[2:].isdigit():
-            candidates = list(qs.filter(recipe_id=int(dish_key[2:])))
-        else:
-            candidates = [i for i in qs.filter(recipe__isnull=True) if make_dish_key(None, i.label) == dish_key]
-    else:
-        return None
+    candidates = _matching_lines(_open_lines_window(user, today), recipe_id=recipe_id, dish_key=dish_key)
     if not candidates:
         return None
     return min(candidates, key=lambda i: _planned_rank(i, today))
+
+
+def _open_lines_of_week(user: AbstractBaseUser, week: date_type) -> QuerySet[BasketItem]:
+    """Lignes ouvertes (ni cuisinées ni reportées) d'une semaine donnée (foyer : `week_owner_ids`)."""
+    return (
+        BasketItem.objects.filter(user_id__in=week_owner_ids(user), week_start=week, carried_over_to__isnull=True)
+        .filter(Q(meal_plan__isnull=True) | Q(meal_plan__confirmed=False))
+        .select_related('recipe', 'meal_plan', 'recipe_batch', 'inspired_by_post__user')
+    )
+
+
+def duplicate_line(
+    user: AbstractBaseUser, *, recipe_id=None, label: str | None = None, week=None, today=None
+) -> BasketItem | None:
+    """
+    Ligne ouverte qui ferait doublon avec l'ajout de ce plat (HW2). Ajout dans la semaine courante (ou sans
+    semaine) : même fenêtre que `planned_line` (semaine courante + datée dans les 7 jours). Ajout dans une
+    autre semaine (navigation, carry-over) : les lignes ouvertes de cette semaine-là.
+    """
+    from .dish_service import dish_key as make_dish_key
+
+    rid = _parse_int(recipe_id, 'recipe_id')
+    key = None if rid is not None else make_dish_key(None, (label or '').strip())
+    if rid is None and not key:
+        return None
+    today = today or user_today(user)
+    target = week if isinstance(week, date_type) else (parse_week(week, user) if week else monday_of(today))
+    if target == monday_of(today):
+        return planned_line(user, recipe_id=rid, dish_key=key, today=today)
+    candidates = _matching_lines(_open_lines_of_week(user, target), recipe_id=rid, dish_key=key)
+    if not candidates:
+        return None
+    return min(candidates, key=lambda i: _planned_rank(i, today))
+
+
+def check_duplicate(
+    user: AbstractBaseUser, *, recipe_id=None, label: str | None = None, week=None, allow_duplicate=False
+) -> None:
+    """Lève `AlreadyPlanned` si le plat a déjà une ligne ouverte (sauf `allow_duplicate`)."""
+    if parse_bool(allow_duplicate):
+        return
+    existing = duplicate_line(user, recipe_id=recipe_id, label=label, week=week)
+    if existing is not None:
+        raise AlreadyPlanned(existing)
+
+
+def parse_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
 
 
 @dataclass
@@ -732,11 +794,24 @@ def cook_now(user: AbstractBaseUser, *, recipe_id=None, basket_item_id=None) -> 
 # ---------------------------------------------------------------------------
 # Report sur la semaine suivante (à la demande, jamais automatique)
 # ---------------------------------------------------------------------------
-def carry_over(user: AbstractBaseUser, *, from_week=None, to_week=None, item_ids=None) -> list[BasketItem]:
+@dataclass
+class CarryOverResult:
+    created: list[BasketItem] = field(default_factory=list)
+    # Envies déjà présentes dans la semaine cible (HW2) : rattachées à la ligne existante, pas recopiées.
+    merged: list[tuple[BasketItem, BasketItem]] = field(default_factory=list)
+
+
+def carry_over(
+    user: AbstractBaseUser, *, from_week=None, to_week=None, item_ids=None, allow_duplicate=False
+) -> CarryOverResult:
     """
     Recopie les envies ouvertes (ni cuisinées ni déjà reportées) de `from_week` (défaut : semaine
     précédente) vers `to_week` (défaut : semaine courante). Les originales restent (historique).
     Idempotent : une envie n'est reportée qu'une fois. Le batch (liste de courses) suit l'envie.
+
+    Doublons (HW2) : une envie dont le plat a déjà une ligne ouverte dans la semaine cible n'est pas
+    recopiée ; elle est marquée reportée **sur cette ligne** (`merged`) — la proposition « Reprendre … ? »
+    disparaît sans créer de doublon. `allow_duplicate` recopie tout.
     """
     current = current_week_start(user)
     source = parse_week(from_week, user) if from_week not in (None, '') else current - timedelta(days=7)
@@ -754,10 +829,21 @@ def carry_over(user: AbstractBaseUser, *, from_week=None, to_week=None, item_ids
         except (TypeError, ValueError) as exc:
             raise BasketError('item_ids must contain integers') from exc
 
-    created: list[BasketItem] = []
+    result = CarryOverResult()
+    allow_duplicate = parse_bool(allow_duplicate)
     with transaction.atomic():
         position = _next_position(user, target)
         for item in qs.order_by('position', 'id'):
+            existing = (
+                None
+                if allow_duplicate
+                else duplicate_line(user, recipe_id=item.recipe_id, label=item.label, week=target)
+            )
+            if existing is not None:
+                item.carried_over_to = existing
+                item.save(update_fields=['carried_over_to', 'updated_at'])
+                result.merged.append((item, existing))
+                continue
             copy = BasketItem.objects.create(
                 user=user,
                 week_start=target,
@@ -773,8 +859,8 @@ def carry_over(user: AbstractBaseUser, *, from_week=None, to_week=None, item_ids
             position += 1
             item.carried_over_to = copy
             item.save(update_fields=['carried_over_to', 'updated_at'])
-            created.append(copy)
-    return created
+            result.created.append(copy)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -899,14 +985,24 @@ def my_turn_count(post: Post) -> int:
     return BasketItem.objects.filter(inspired_by_post=post).values('user_id').distinct().count()
 
 
-def add_my_turn(user: AbstractBaseUser, post: Post, *, week=None) -> tuple[BasketItem, bool]:
-    """Ajoute le plat du post au panier (idempotent) et prévient l'auteur (une fois par ami et par post)."""
+def add_my_turn(user: AbstractBaseUser, post: Post, *, week=None, allow_duplicate=False) -> tuple[BasketItem, bool]:
+    """
+    Ajoute le plat du post au panier (idempotent) et prévient l'auteur (une fois par ami et par post).
+    Plat déjà dans ta semaine par un autre chemin → `AlreadyPlanned` (409), sauf `allow_duplicate` (HW2).
+    """
     existing = my_turn_items(user, post).filter(NOT_COOKED, carried_over_to__isnull=True).order_by('-id').first()
     if existing:
         return existing, False
     recipe, label = post_dish(post)
     if not recipe and not label:
         raise BasketError('This post has no dish to add', 400, 'missing_dish')
+    check_duplicate(
+        user,
+        recipe_id=recipe.id if recipe else None,
+        label=label,
+        week=week,
+        allow_duplicate=allow_duplicate,
+    )
     item = add_item(
         user,
         recipe_id=recipe.id if recipe else None,
@@ -1004,3 +1100,77 @@ def notify_inspiration_cooked(post: Post) -> None:
     if original is None:
         return
     _notify_author_once('a_mon_tour_cooked', original, actor=post.user, data={'cooked_post_id': post.id})
+
+
+# ---------------------------------------------------------------------------
+# Backfill HW2 : repas futurs non cuisinés sans ligne → une ligne par recette
+# ---------------------------------------------------------------------------
+def backfill_basket_lines(*, today=None, user=None, dry_run: bool = False) -> dict:
+    """
+    Pour chaque repas daté `>= today`, non confirmé, non posté, qui contient des recettes : une ligne par
+    recette qui n'a pas encore de ligne sur ce repas (`meal_plan` lié, `owns_meal_plan=False`, batch du
+    repas, `week_start` = lundi de la date, convives du repas). Idempotent. `dry_run` : compte seulement.
+    Appelé par `manage.py backfill_basket_lines`.
+    """
+    today = today or timezone.localdate()
+    meals = (
+        MealPlan.objects.filter(date__gte=today, confirmed=False, meal_plan_recipe_batches__isnull=False)
+        .exclude(id__in=Post.objects.filter(meal_plan__isnull=False).values('meal_plan_id'))
+        .distinct()
+        .order_by('user_id', 'date', 'id')
+    )
+    if user is not None:
+        meals = meals.filter(user=user)
+
+    stats = {'meal_plans': 0, 'created': 0, 'already_linked': 0, 'users': 0}
+    users: set[int] = set()
+    positions: dict[tuple[int, date_type], int] = {}
+    for meal_plan in meals.iterator(chunk_size=200):
+        stats['meal_plans'] += 1
+        linked = set(
+            BasketItem.objects.filter(meal_plan=meal_plan, recipe__isnull=False).values_list('recipe_id', flat=True)
+        )
+        mprbs = (
+            MealPlanRecipeBatch.objects.filter(meal_plan=meal_plan)
+            .select_related('recipe_batch__recipe')
+            .order_by('order', 'id')
+        )
+        week = monday_of(meal_plan.date)
+        for mprb in mprbs:
+            recipe = mprb.recipe_batch.recipe if mprb.recipe_batch_id else None
+            if recipe is None:
+                continue
+            if recipe.id in linked:
+                stats['already_linked'] += 1
+                continue
+            linked.add(recipe.id)
+            stats['created'] += 1
+            users.add(meal_plan.user_id)
+            if dry_run:
+                continue
+            key = (meal_plan.user_id, week)
+            if key not in positions:
+                current = BasketItem.objects.filter(user_id=meal_plan.user_id, week_start=week).aggregate(
+                    m=Max('position')
+                )['m']
+                positions[key] = 0 if current is None else current + 1
+            BasketItem.objects.create(
+                user_id=meal_plan.user_id,
+                week_start=week,
+                recipe=recipe,
+                label=recipe.title[:LABEL_MAX_LENGTH],
+                servings=(
+                    mprb.portions
+                    if mprb.is_portions_overridden and mprb.portions and 1 <= mprb.portions <= MAX_SERVINGS
+                    else None
+                ),
+                guest_count=min(max(meal_plan.guest_count or 0, 0), MAX_SERVINGS),
+                excluded_household_ids=list(meal_plan.excluded_household_ids or []),
+                position=positions[key],
+                recipe_batch=mprb.recipe_batch,
+                meal_plan=meal_plan,
+                owns_meal_plan=False,
+            )
+            positions[key] += 1
+    stats['users'] = len(users)
+    return stats

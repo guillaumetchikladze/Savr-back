@@ -50,7 +50,11 @@ def test_recipes_reached_legitimately_stay_usable(api, user, make_user, make_rec
         user=chef, meal_plan=mp, recipe_batch=mp.meal_plan_recipe_batches.get().recipe_batch, is_published=True
     )
     assert client.post(f'/api/posts/{post.id}/my-turn/', format='json').status_code == 201
-    assert client.post('/api/basket/', {'recipe_id': secret.id}, format='json').status_code == 201
+    # Déjà dans la semaine via « À mon tour » (HW2 : 409 already_planned) → forcé, la recette reste utilisable.
+    assert client.post('/api/basket/', {'recipe_id': secret.id}, format='json').status_code == 409
+    assert (
+        client.post('/api/basket/', {'recipe_id': secret.id, 'allow_duplicate': True}, format='json').status_code == 201
+    )
     assert client.post('/api/posts/cooked/', {'recipe_id': secret.id}, format='json').status_code == 201
 
 

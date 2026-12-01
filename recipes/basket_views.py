@@ -3,14 +3,15 @@ API du panier « Cette semaine » (envies non datées). Contrat front : `.claude
 
     GET    /basket/?week=YYYY-MM-DD          semaine (défaut : courante, fuseau de l'utilisateur)
     POST   /basket/                          {recipe_id | label, servings?, week?, guest_count?, excluded_household_ids?,
-                                              date?, meal_time?}  date → envie datée tout de suite (tout ou rien)
+                                              date?, meal_time?, allow_duplicate?}  date → envie datée tout de suite
+                                              (tout ou rien) ; plat déjà dans ta semaine → 409 already_planned
     PATCH  /basket/{id}/                     {servings?, label?, guest_count?, excluded_household_ids?}
     POST   /basket/diners/                   {week?, guest_count?, excluded_household_ids?}  en-tête « Pour N »
     DELETE /basket/{id}/
     POST   /basket/reorder/                  {item_ids, week?}
     POST   /basket/{id}/schedule/            {date, meal_time? | meal_plan_id}  → repas planifié normal
     DELETE /basket/{id}/schedule/            → de nouveau sans date
-    POST   /basket/carry-over/               {from_week?, to_week?, item_ids?}
+    POST   /basket/carry-over/               {from_week?, to_week?, item_ids?, allow_duplicate?}
     POST   /basket/shopping-list/            {item_ids? | week?, shopping_list_id? | name?}
     GET|POST /basket/{id}/sub-recipe-modes/  {modes: {recipe_ingredient_id: "buy" | "make"}, replace?}
     GET    /basket/planned-for-recipe/?recipe_id= | ?dish_key=   ligne prévue (semaine courante + 7 jours)
@@ -38,8 +39,17 @@ from core.idempotency import REPLAY_HEADER, _claim, _json_body, idempotent, requ
 from .models import BasketItem
 from .serializers import ShoppingListSerializer, UserLightSerializer
 from .services import basket_service as basket
-from .services.basket_service import BasketError
+from .services.basket_service import AlreadyPlanned, BasketError
 from .services.diners_service import basket_item_composition, context_cache, diners_payload
+
+
+def already_planned_response(exc: AlreadyPlanned, request) -> Response:
+    """409 `already_planned` (HW2) : la ligne existante, de quoi écrire « Elle est déjà prévue jeudi. »."""
+    today = basket.user_today(request.user)
+    return Response(
+        {'error': exc.message, 'code': exc.code, 'planned': planned_payload(exc.item, request, today)},
+        status=status.HTTP_409_CONFLICT,
+    )
 
 
 def _basket_errors(view):
@@ -47,6 +57,8 @@ def _basket_errors(view):
     def wrapper(self, request, *args, **kwargs):
         try:
             return view(self, request, *args, **kwargs)
+        except AlreadyPlanned as exc:
+            return already_planned_response(exc, request)
         except BasketError as exc:
             return Response({'error': exc.message, 'code': exc.code}, status=exc.status_code)
 
@@ -276,6 +288,17 @@ class BasketViewSet(viewsets.ViewSet):
             if existing is not None:
                 return Response(basket_item_payload(existing, request), status=status.HTTP_200_OK)
 
+        # Doublon (HW2) : le plat a déjà une ligne ouverte dans ta semaine → 409 `already_planned` (la
+        # ligne existante), sauf `allow_duplicate: true` (« En ajouter une autre »). Le back prévient, l'app
+        # choisit. Levé dans la transaction de `client_request_id` → la réservation est annulée.
+        basket.check_duplicate(
+            request.user,
+            recipe_id=parsed_recipe_id,
+            label=data.get('label'),
+            week=day or data.get('week'),
+            allow_duplicate=data.get('allow_duplicate'),
+        )
+
         with transaction.atomic():
             item = basket.add_item(
                 request.user,
@@ -426,16 +449,32 @@ class BasketViewSet(viewsets.ViewSet):
     @_basket_errors
     def carry_over(self, request):
         data = request.data
-        created = basket.carry_over(
+        result = basket.carry_over(
             request.user,
             from_week=data.get('from_week'),
             to_week=data.get('to_week'),
             item_ids=data.get('item_ids'),
+            allow_duplicate=data.get('allow_duplicate'),
         )
+        created = result.created
         week_now = basket.current_week_start(request.user)
-        target = created[0].week_start if created else week_now
+        if created:
+            target = created[0].week_start
+        elif result.merged:
+            target = result.merged[0][1].week_start
+        else:
+            target = week_now
+        today = basket.user_today(request.user)
         return Response(
-            {'carried_over_count': len(created), 'week': self._week_payload(request, target)},
+            {
+                'carried_over_count': len(created),
+                # Déjà dans la semaine cible (HW2) : pas recopiées, rattachées à la ligne existante.
+                'already_planned': [
+                    {'id': original.id, 'planned': planned_payload(existing, request, today)}
+                    for original, existing in result.merged
+                ],
+                'week': self._week_payload(request, target),
+            },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 

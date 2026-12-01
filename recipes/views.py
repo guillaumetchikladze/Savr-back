@@ -76,6 +76,7 @@ from .services.meal_plan_service import (
     create_composer_slot,
     discard_composer_slot,
     infer_meal_time_from_hour,
+    meal_is_free,
     place_recipe_in_slot,
     relink_composer_photos_to_meal_plan,
     update_composer_slot,
@@ -4037,9 +4038,22 @@ class MealPlanViewSet(viewsets.ModelViewSet):
                     slot_key=source_meal_plan.slot_key,
                 ).first()
 
-                if existing_meal_plan:
+                if existing_meal_plan and meal_is_free(existing_meal_plan):
                     existing_meal_plan.meal_plan_recipe_batches.all().delete()
                     meal_plan = existing_meal_plan
+                elif existing_meal_plan:
+                    # Repas cuisiné ou posté : jamais vidé ni écrasé (HW2) → nouveau créneau « other » le
+                    # même jour, comme `place_recipe_in_slot` / `basket_service.schedule_item`.
+                    meal_plan = MealPlan.objects.create(
+                        user=request.user,
+                        date=target_date,
+                        meal_time='other',
+                        slot_key=str(uuid.uuid4()),
+                        custom_label=(source_meal_plan.custom_label or existing_meal_plan.custom_label or 'Repas')[:80],
+                        scheduled_time=source_meal_plan.scheduled_time,
+                        meal_type=source_meal_plan.meal_type,
+                        confirmed=False,
+                    )
                 else:
                     meal_plan = MealPlan.objects.create(
                         user=request.user,
@@ -6188,11 +6202,12 @@ class PostViewSet(viewsets.ModelViewSet):
         """
         « À mon tour » : POST ajoute le plat du post au panier « Cette semaine » (idempotent) et
         prévient l'auteur ; DELETE retire les envies non cuisinées issues de ce post.
-        Body POST optionnel : week (YYYY-MM-DD). Réponse : {post_id, has_my_turn, my_turn_count,
-        created, basket_item}.
+        Body POST optionnel : week (YYYY-MM-DD), allow_duplicate. Réponse : {post_id, has_my_turn,
+        my_turn_count, created, basket_item} ; plat déjà dans ta semaine → 409 `already_planned` (HW2).
         """
-        from .basket_views import basket_item_payload
+        from .basket_views import already_planned_response, basket_item_payload
         from .services.basket_service import (
+            AlreadyPlanned,
             BasketError,
             add_my_turn,
             has_my_turn,
@@ -6217,7 +6232,15 @@ class PostViewSet(viewsets.ModelViewSet):
             remove_my_turn(request.user, post)
         else:
             try:
-                item, created = add_my_turn(request.user, post, week=request.data.get('week'))
+                item, created = add_my_turn(
+                    request.user,
+                    post,
+                    week=request.data.get('week'),
+                    allow_duplicate=request.data.get('allow_duplicate'),
+                )
+            except AlreadyPlanned as exc:
+                # Plat déjà dans ta semaine (HW2) : 409 `already_planned`, rien d'ajouté ni notifié.
+                return already_planned_response(exc, request)
             except BasketError as exc:
                 return Response({'error': exc.message, 'code': exc.code}, status=exc.status_code)
 

@@ -151,6 +151,21 @@ Django → **Politiques de version de l'app** (une ligne par plateforme, sans re
 - `APP_VERSION_ENFORCEMENT=True` ajoute un HTTP 426 sur toute l'API pour les clients envoyant
   `X-App-Version`/`X-App-Platform` sous la minimale (désactivé par défaut).
 
+## 🗓️ Backfill « Cette semaine » (HW2, une fois après le déploiement)
+
+Depuis HW2, toute intention de cuisiner passe par une ligne de la semaine (`BasketItem`). Les repas
+planifiés avant (planning, « Planifier » de la page recette, chat) n'en ont pas et n'apparaîtraient pas
+dans « Cette semaine ». Après `migrate`, lancer (idempotent, relançable sans risque) :
+
+```bash
+docker compose exec django python manage.py backfill_basket_lines --dry-run   # compte seulement
+docker compose exec django python manage.py backfill_basket_lines
+```
+
+Une ligne par recette de chaque repas daté à partir d'aujourd'hui, non cuisiné et non posté, qui n'a pas
+encore de ligne sur ce repas (`--user <id|username>` pour un seul compte, `--today YYYY-MM-DD` pour la date
+de référence). Retirer une telle ligne de la semaine retire la recette du repas sans supprimer le repas.
+
 ## 🛠️ Commandes Utiles
 
 ### Voir les logs en temps réel
